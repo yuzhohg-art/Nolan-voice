@@ -26,6 +26,8 @@ import {
   getAllProjects,
   getGlossary,
   getProjectById,
+  getProjectForUser,
+  getProjectsForUser,
   resolveSafePath,
   UPLOADS_DIR,
   updateProject,
@@ -108,7 +110,7 @@ async function runPipeline(projectId: string): Promise<void> {
 
   const allSegments: DialogueSegment[] = [];
   const speakerMap = new Map<string, SpeakerProfile>();
-  const glossary = getGlossary();
+  const glossary = getGlossary(project.ownerId);
   let detectedLanguage = 'Unknown';
   let previousHint = '';
 
@@ -676,11 +678,14 @@ export function cleanupStaleWorkArtifacts(targetProjectId?: string): number {
   return cleaned;
 }
 
-export async function repairSingleProject(projectId: string): Promise<{
+export async function repairSingleProject(
+  projectId: string,
+  uid?: string
+): Promise<{
   project: VideoProject;
   action: 'already-running' | 'reprocessed' | 'repaired-audio';
 }> {
-  const project = getProjectById(projectId);
+  const project = uid ? getProjectForUser(projectId, uid) : getProjectById(projectId);
   if (!project) {
     throw new Error('Project not found.');
   }
@@ -734,16 +739,10 @@ export async function repairSingleProject(projectId: string): Promise<{
   return { project: repaired, action: 'repaired-audio' };
 }
 
-export function repairAllStudio(): {
-  repairedCount: number;
-  cleanedArtifacts: number;
-  projects: VideoProject[];
-} {
-  ensureDirectories();
-  const cleanedArtifacts = cleanupStaleWorkArtifacts();
+function repairProjectList(list: VideoProject[]): number {
   let repairedCount = 0;
 
-  for (const project of getAllProjects()) {
+  for (const project of list) {
     const stuck =
       (project.status === 'queued' || project.status === 'processing') &&
       !isProjectQueuedOrActive(project.id);
@@ -793,6 +792,37 @@ export function repairAllStudio(): {
       }
     }
   }
+
+  return repairedCount;
+}
+
+export function repairUserStudio(uid: string): {
+  repairedCount: number;
+  cleanedArtifacts: number;
+  projects: VideoProject[];
+} {
+  ensureDirectories();
+  const userProjects = getProjectsForUser(uid);
+  let cleanedArtifacts = 0;
+  for (const proj of userProjects) {
+    cleanedArtifacts += cleanupStaleWorkArtifacts(proj.id);
+  }
+  const repairedCount = repairProjectList(userProjects);
+  return {
+    repairedCount,
+    cleanedArtifacts,
+    projects: getProjectsForUser(uid),
+  };
+}
+
+export function repairAllStudio(): {
+  repairedCount: number;
+  cleanedArtifacts: number;
+  projects: VideoProject[];
+} {
+  ensureDirectories();
+  const cleanedArtifacts = cleanupStaleWorkArtifacts();
+  const repairedCount = repairProjectList(getAllProjects());
 
   return {
     repairedCount,

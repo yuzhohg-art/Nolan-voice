@@ -103,8 +103,16 @@ export interface ExportArtifact {
 export type ProcessingMode = 'subtitles-and-dub' | 'subtitles-only';
 export type ProjectSourceType = 'upload' | 'youtube';
 
+export interface StudioUserProfile {
+  uid: string;
+  email: string;
+  displayName: string;
+  photoURL?: string;
+}
+
 export interface VideoProject {
   id: string;
+  ownerId?: string;
   title: string;
   sourceType?: ProjectSourceType;
   youtubeId?: string;

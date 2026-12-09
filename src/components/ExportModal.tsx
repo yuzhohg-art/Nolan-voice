@@ -1,6 +1,6 @@
 import { Captions, Download, FileCode, FileText, Film, Loader2, X } from 'lucide-react';
 import { useState } from 'react';
-import { exportProjectMedia, formatBytes } from '../lib/api';
+import { exportProjectMedia, formatBytes, withMediaToken } from '../lib/api';
 import type { ExportMode, ExportQuality, VideoProject } from '../types';
 
 interface ExportModalProps {
@@ -93,7 +93,7 @@ export function ExportModal({ project, onClose, onProjectUpdated }: ExportModalP
       const res = await exportProjectMedia(project.id, selectedMode, quality);
       onProjectUpdated(res.project);
       const link = document.createElement('a');
-      link.href = res.artifact.url;
+      link.href = withMediaToken(res.artifact.url);
       link.download = res.artifact.filename;
       document.body.appendChild(link);
       link.click();
@@ -227,7 +227,7 @@ export function ExportModal({ project, onClose, onProjectUpdated }: ExportModalP
                       </div>
                     </div>
                     <a
-                      href={exp.url}
+                      href={withMediaToken(exp.url)}
                       download={exp.filename}
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-white/10 hover:bg-white/15 text-white whitespace-nowrap shrink-0"
                     >

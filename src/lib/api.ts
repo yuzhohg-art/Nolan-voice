@@ -8,12 +8,58 @@ import type {
   ProcessingMode,
   SomaliDialect,
   SomaliVoiceId,
+  StudioUserProfile,
   SubtitlePolishMode,
   VideoProject,
   VoiceOptionInfo,
   VoiceProviderId,
   VoiceProviderStatus,
 } from '../types';
+
+let authTokenProvider: (() => Promise<string | null>) | null = null;
+let cachedMediaToken: string | null = null;
+
+export function setAuthTokenProvider(provider: (() => Promise<string | null>) | null): void {
+  authTokenProvider = provider;
+}
+
+export function setMediaToken(token: string | null): void {
+  cachedMediaToken = token;
+}
+
+export function withMediaToken(rawUrl?: string): string {
+  if (!rawUrl) return '';
+  if (!rawUrl.startsWith('/media/')) return rawUrl;
+  if (!cachedMediaToken) return rawUrl;
+  const sep = rawUrl.includes('?') ? '&' : '?';
+  return `${rawUrl}${sep}mt=${encodeURIComponent(cachedMediaToken)}`;
+}
+
+async function authFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+  const headers = new Headers(init?.headers ?? {});
+  if (authTokenProvider) {
+    const token = await authTokenProvider();
+    if (token) {
+      headers.set('Authorization', `Bearer ${token}`);
+    }
+  }
+  return fetch(input, { ...init, headers });
+}
+
+export async function fetchMediaTokenSession(): Promise<{
+  mediaToken: string;
+  expiresAt: number;
+  user: StudioUserProfile;
+}> {
+  const res = await authFetch('/api/auth/media-token');
+  const data = await parseJson<{
+    mediaToken: string;
+    expiresAt: number;
+    user: StudioUserProfile;
+  }>(res);
+  setMediaToken(data.mediaToken);
+  return data;
+}
 
 export const PUBLIC_APP_URL =
   'https://ais-pre-srsw7i2tbye2l6if6h6nrm-805009836739.europe-west2.run.app';
@@ -117,26 +163,36 @@ async function parseJson<T>(res: Response): Promise<T> {
 }
 
 export async function fetchProjects(): Promise<VideoProject[]> {
-  const res = await fetch('/api/projects');
+  const res = await authFetch('/api/projects');
   const data = await parseJson<{ projects: VideoProject[] }>(res);
   return data.projects;
 }
 
+export async function restoreProjectToServer(project: VideoProject): Promise<VideoProject> {
+  const res = await authFetch('/api/projects/restore', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ project }),
+  });
+  const data = await parseJson<{ project: VideoProject }>(res);
+  return data.project;
+}
+
 export async function fetchProject(id: string): Promise<VideoProject> {
-  const res = await fetch(`/api/projects/${encodeURIComponent(id)}`);
+  const res = await authFetch(`/api/projects/${encodeURIComponent(id)}`);
   const data = await parseJson<{ project: VideoProject }>(res);
   return data.project;
 }
 
 export async function deleteProject(id: string): Promise<void> {
-  const res = await fetch(`/api/projects/${encodeURIComponent(id)}`, {
+  const res = await authFetch(`/api/projects/${encodeURIComponent(id)}`, {
     method: 'DELETE',
   });
   await parseJson<{ ok: boolean }>(res);
 }
 
 export async function clearAllProjects(): Promise<void> {
-  const res = await fetch('/api/projects', {
+  const res = await authFetch('/api/projects', {
     method: 'DELETE',
   });
   await parseJson<{ ok: boolean }>(res);
@@ -151,43 +207,49 @@ export function uploadVideoWithProgress(opts: {
   processingMode?: ProcessingMode;
   onProgress: (pct: number) => void;
 }): Promise<VideoProject> {
-  return new Promise((resolve, reject) => {
-    const form = new FormData();
-    form.append('video', opts.file);
-    form.append('title', opts.title);
-    form.append('dialect', opts.dialect);
-    if (opts.voiceId) form.append('voiceId', opts.voiceId);
-    if (opts.voiceProvider) form.append('voiceProvider', opts.voiceProvider);
-    form.append('processingMode', opts.processingMode ?? 'subtitles-only');
+  return (async () => {
+    const token = authTokenProvider ? await authTokenProvider() : null;
+    return await new Promise<VideoProject>((resolve, reject) => {
+      const form = new FormData();
+      form.append('video', opts.file);
+      form.append('title', opts.title);
+      form.append('dialect', opts.dialect);
+      if (opts.voiceId) form.append('voiceId', opts.voiceId);
+      if (opts.voiceProvider) form.append('voiceProvider', opts.voiceProvider);
+      form.append('processingMode', opts.processingMode ?? 'subtitles-only');
 
-    const xhr = new XMLHttpRequest();
-    xhr.open('POST', '/api/projects/upload');
-
-    xhr.upload.onprogress = (ev) => {
-      if (ev.lengthComputable) {
-        opts.onProgress(Math.round((ev.loaded / ev.total) * 100));
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', '/api/projects/upload');
+      if (token) {
+        xhr.setRequestHeader('Authorization', `Bearer ${token}`);
       }
-    };
 
-    xhr.onload = () => {
-      try {
-        const parsed = JSON.parse(xhr.responseText) as {
-          project?: VideoProject;
-          error?: string;
-        };
-        if (xhr.status >= 200 && xhr.status < 300 && parsed.project) {
-          resolve(parsed.project);
-        } else {
-          reject(new Error(parsed.error || `Upload failed (${xhr.status})`));
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable) {
+          opts.onProgress(Math.round((ev.loaded / ev.total) * 100));
         }
-      } catch {
-        reject(new Error('Invalid server response during upload.'));
-      }
-    };
+      };
 
-    xhr.onerror = () => reject(new Error('Network error while uploading video.'));
-    xhr.send(form);
-  });
+      xhr.onload = () => {
+        try {
+          const parsed = JSON.parse(xhr.responseText) as {
+            project?: VideoProject;
+            error?: string;
+          };
+          if (xhr.status >= 200 && xhr.status < 300 && parsed.project) {
+            resolve(parsed.project);
+          } else {
+            reject(new Error(parsed.error || `Upload failed (${xhr.status})`));
+          }
+        } catch {
+          reject(new Error('Invalid server response during upload.'));
+        }
+      };
+
+      xhr.onerror = () => reject(new Error('Network error while uploading video.'));
+      xhr.send(form);
+    });
+  })();
 }
 
 export async function importYouTubeProject(opts: {
@@ -198,7 +260,7 @@ export async function importYouTubeProject(opts: {
   voiceProvider?: VoiceProviderId;
   processingMode?: ProcessingMode;
 }): Promise<VideoProject> {
-  const res = await fetch('/api/projects/youtube', {
+  const res = await authFetch('/api/projects/youtube', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -219,7 +281,7 @@ export async function startProjectProcessing(
     processingMode?: ProcessingMode;
   }
 ): Promise<VideoProject> {
-  const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/process`, {
+  const res = await authFetch(`/api/projects/${encodeURIComponent(projectId)}/process`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -235,7 +297,7 @@ export async function repairProject(projectId: string): Promise<{
   project: VideoProject;
   action: 'already-running' | 'reprocessed' | 'repaired-audio';
 }> {
-  const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/repair`, {
+  const res = await authFetch(`/api/projects/${encodeURIComponent(projectId)}/repair`, {
     method: 'POST',
   });
   return parseJson<{
@@ -250,7 +312,7 @@ export async function repairStudioSystem(): Promise<{
   cleanedArtifacts: number;
   projects: VideoProject[];
 }> {
-  const res = await fetch('/api/system/repair', {
+  const res = await authFetch('/api/system/repair', {
     method: 'POST',
   });
   return parseJson<{
@@ -265,7 +327,7 @@ export async function patchProject(
   projectId: string,
   patch: Partial<VideoProject>
 ): Promise<VideoProject> {
-  const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}`, {
+  const res = await authFetch(`/api/projects/${encodeURIComponent(projectId)}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(patch),
@@ -278,7 +340,7 @@ export async function retranslateProject(
   projectId: string,
   dialect: SomaliDialect
 ): Promise<VideoProject> {
-  const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/retranslate`, {
+  const res = await authFetch(`/api/projects/${encodeURIComponent(projectId)}/retranslate`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ dialect }),
@@ -291,7 +353,7 @@ export async function autoSyncSubtitles(
   projectId: string,
   splitLong = true
 ): Promise<{ project: VideoProject; fixedCount: number; splitCount: number }> {
-  const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/subtitle-auto-sync`, {
+  const res = await authFetch(`/api/projects/${encodeURIComponent(projectId)}/subtitle-auto-sync`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ splitLong }),
@@ -304,7 +366,7 @@ export async function aiPolishSubtitles(
   mode: SubtitlePolishMode,
   segmentIds?: string[]
 ): Promise<{ project: VideoProject; updatedCount: number; mode: SubtitlePolishMode }> {
-  const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/subtitle-ai-polish`, {
+  const res = await authFetch(`/api/projects/${encodeURIComponent(projectId)}/subtitle-ai-polish`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ mode, segmentIds }),
@@ -319,7 +381,7 @@ export async function refineSubtitleSegment(
   segmentId: string,
   opts?: { instruction?: string; dialect?: SomaliDialect }
 ): Promise<{ project: VideoProject; segment: VideoProject['segments'][number] }> {
-  const res = await fetch(
+  const res = await authFetch(
     `/api/projects/${encodeURIComponent(projectId)}/segments/${encodeURIComponent(segmentId)}/refine`,
     {
       method: 'POST',
@@ -335,7 +397,7 @@ export async function regenerateSegmentDub(
   segmentId: string,
   payload?: { somaliText?: string; voiceId?: SomaliVoiceId; emotion?: string }
 ): Promise<VideoProject> {
-  const res = await fetch(
+  const res = await authFetch(
     `/api/projects/${encodeURIComponent(projectId)}/segments/${encodeURIComponent(segmentId)}/regenerate`,
     {
       method: 'POST',
@@ -351,7 +413,7 @@ export async function redubProject(
   projectId: string,
   speakerId?: string
 ): Promise<VideoProject> {
-  const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/redub`, {
+  const res = await authFetch(`/api/projects/${encodeURIComponent(projectId)}/redub`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ speakerId }),
@@ -364,7 +426,7 @@ export async function remixProjectAudio(
   projectId: string,
   audioMix: VideoProject['audioMix']
 ): Promise<VideoProject> {
-  const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/remix`, {
+  const res = await authFetch(`/api/projects/${encodeURIComponent(projectId)}/remix`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ audioMix }),
@@ -378,7 +440,7 @@ export async function exportProjectMedia(
   mode: ExportMode,
   quality: ExportQuality
 ): Promise<{ artifact: ExportArtifact; project: VideoProject }> {
-  const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/export`, {
+  const res = await authFetch(`/api/projects/${encodeURIComponent(projectId)}/export`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ mode, quality }),
@@ -390,7 +452,7 @@ export async function fetchVoices(): Promise<{
   voices: VoiceOptionInfo[];
   providers: VoiceProviderStatus[];
 }> {
-  const res = await fetch('/api/voices');
+  const res = await authFetch('/api/voices');
   return parseJson<{ voices: VoiceOptionInfo[]; providers: VoiceProviderStatus[] }>(res);
 }
 
@@ -401,7 +463,7 @@ export async function previewSomaliVoice(opts: {
   emotion?: string;
   provider?: VoiceProviderId;
 }): Promise<string> {
-  const res = await fetch('/api/voices/preview', {
+  const res = await authFetch('/api/voices/preview', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(opts),
@@ -411,12 +473,12 @@ export async function previewSomaliVoice(opts: {
 }
 
 export async function fetchSettings(): Promise<AppSettings> {
-  const res = await fetch('/api/settings');
+  const res = await authFetch('/api/settings');
   return parseJson<AppSettings>(res);
 }
 
 export async function updateSettings(settings: AppSettings): Promise<AppSettings> {
-  const res = await fetch('/api/settings', {
+  const res = await authFetch('/api/settings', {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(settings),
@@ -425,7 +487,7 @@ export async function updateSettings(settings: AppSettings): Promise<AppSettings
 }
 
 export async function fetchGlossary(): Promise<GlossaryEntry[]> {
-  const res = await fetch('/api/glossary');
+  const res = await authFetch('/api/glossary');
   const data = await parseJson<{ glossary: GlossaryEntry[] }>(res);
   return data.glossary;
 }
@@ -438,7 +500,7 @@ export async function saveGlossaryEntry(payload: {
   notes?: string;
   caseSensitive?: boolean;
 }): Promise<{ entry: GlossaryEntry; glossary: GlossaryEntry[] }> {
-  const res = await fetch('/api/glossary', {
+  const res = await authFetch('/api/glossary', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
@@ -449,7 +511,7 @@ export async function saveGlossaryEntry(payload: {
 export async function replaceGlossaryEntries(
   entries: Array<Partial<GlossaryEntry>>
 ): Promise<GlossaryEntry[]> {
-  const res = await fetch('/api/glossary', {
+  const res = await authFetch('/api/glossary', {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ entries }),
@@ -459,7 +521,7 @@ export async function replaceGlossaryEntries(
 }
 
 export async function deleteGlossaryEntry(entryId: string): Promise<GlossaryEntry[]> {
-  const res = await fetch(`/api/glossary/${encodeURIComponent(entryId)}`, {
+  const res = await authFetch(`/api/glossary/${encodeURIComponent(entryId)}`, {
     method: 'DELETE',
   });
   const data = await parseJson<{ ok: boolean; glossary: GlossaryEntry[] }>(res);
@@ -470,7 +532,7 @@ export async function applyGlossaryToProject(
   projectId: string,
   mode: 'ai' | 'instant'
 ): Promise<{ project: VideoProject; updatedCount: number; mode: 'ai' | 'instant' }> {
-  const res = await fetch(
+  const res = await authFetch(
     `/api/projects/${encodeURIComponent(projectId)}/apply-glossary`,
     {
       method: 'POST',

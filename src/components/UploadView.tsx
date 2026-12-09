@@ -17,6 +17,7 @@ import {
   repairProject,
   startProjectProcessing,
   uploadVideoWithProgress,
+  withMediaToken,
 } from '../lib/api';
 import type {
   AppSettings,
@@ -355,7 +356,7 @@ export function UploadView({
                   />
                 ) : (
                   <video
-                    src={localPreviewUrl || activeProject?.videoUrl}
+                    src={localPreviewUrl || withMediaToken(activeProject?.videoUrl)}
                     controls
                     onLoadedMetadata={(e) => {
                       if (localPreviewUrl) {

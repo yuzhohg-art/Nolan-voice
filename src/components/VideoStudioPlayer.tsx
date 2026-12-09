@@ -9,7 +9,7 @@ import {
   VolumeX,
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { formatTimecode } from '../lib/api';
+import { formatTimecode, withMediaToken } from '../lib/api';
 import type { DialogueSegment, SubtitleStyle } from '../types';
 
 interface VideoStudioPlayerProps {
@@ -450,7 +450,7 @@ export function VideoStudioPlayer({
         ) : (
           <video
             ref={videoRef}
-            src={videoUrl}
+            src={withMediaToken(videoUrl)}
             playsInline
             onLoadedMetadata={(e) => {
               setDuration(e.currentTarget.duration || 0);

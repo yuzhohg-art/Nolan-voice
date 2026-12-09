@@ -1,0 +1,355 @@
+{
+  "entities": {
+    "UserStudioProfile": {
+      "title": "User Studio Profile",
+      "description": "Private user account profile and default Somali subtitle studio settings.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the account owner.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "User display name from sign-in provider.",
+          "maxLength": 120
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified account email address.",
+          "maxLength": 200
+        },
+        "photoUrl": {
+          "type": "string",
+          "description": "Optional profile avatar URL.",
+          "maxLength": 500
+        },
+        "defaultDialect": {
+          "type": "string",
+          "enum": ["standard", "northern", "southern", "banaadiri"],
+          "maxLength": 32
+        },
+        "defaultVoiceId": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "defaultVoiceProvider": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "defaultQuality": {
+          "type": "string",
+          "enum": ["480p", "720p", "1080p", "4k"],
+          "maxLength": 16
+        },
+        "defaultSubtitleStyle": {
+          "type": "object",
+          "description": "Default subtitle font, color, size, placement, and animation preferences."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "displayName",
+        "email",
+        "defaultDialect",
+        "defaultVoiceId",
+        "defaultVoiceProvider",
+        "defaultQuality",
+        "defaultSubtitleStyle",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserGlossaryEntry": {
+      "title": "User Glossary Entry",
+      "description": "A user-owned custom Somali dictionary rule.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sourceTerm": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "somaliTerm": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "category": {
+          "type": "string",
+          "enum": ["brand", "technical", "name", "religious", "general"],
+          "maxLength": 32
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "caseSensitive": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "sourceTerm",
+        "somaliTerm",
+        "category",
+        "caseSensitive",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "VideoProject": {
+      "title": "Video Project",
+      "description": "User-owned video subtitle translation project metadata and styling.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "sourceType": {
+          "type": "string",
+          "enum": ["upload", "youtube"],
+          "maxLength": 20
+        },
+        "youtubeId": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "youtubeUrl": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "thumbnailUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "originalFilename": {
+          "type": "string",
+          "maxLength": 260
+        },
+        "videoUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "bgAudioUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "mixedDubUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "durationSec": {
+          "type": "number"
+        },
+        "width": {
+          "type": "number"
+        },
+        "height": {
+          "type": "number"
+        },
+        "fps": {
+          "type": "number"
+        },
+        "fileSizeBytes": {
+          "type": "number"
+        },
+        "hasAudioStream": {
+          "type": "boolean"
+        },
+        "detectedLanguage": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "dialect": {
+          "type": "string",
+          "enum": ["standard", "northern", "southern", "banaadiri"],
+          "maxLength": 32
+        },
+        "defaultVoiceId": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "voiceProvider": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "processingMode": {
+          "type": "string",
+          "enum": ["subtitles-only", "subtitles-and-dub"],
+          "maxLength": 32
+        },
+        "status": {
+          "type": "string",
+          "enum": ["uploaded", "queued", "processing", "completed", "failed"],
+          "maxLength": 24
+        },
+        "processing": {
+          "type": "object"
+        },
+        "errorMessage": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "speakers": {
+          "type": "array"
+        },
+        "segmentCount": {
+          "type": "number"
+        },
+        "subtitleStyle": {
+          "type": "object"
+        },
+        "audioMix": {
+          "type": "object"
+        },
+        "exports": {
+          "type": "array"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "title",
+        "sourceType",
+        "originalFilename",
+        "videoUrl",
+        "durationSec",
+        "width",
+        "height",
+        "fps",
+        "fileSizeBytes",
+        "hasAudioStream",
+        "detectedLanguage",
+        "dialect",
+        "defaultVoiceId",
+        "voiceProvider",
+        "processingMode",
+        "status",
+        "processing",
+        "speakers",
+        "segmentCount",
+        "subtitleStyle",
+        "audioMix",
+        "exports",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ProjectCueChunk": {
+      "title": "Project Subtitle Cue Chunk",
+      "description": "Bounded chunk of up to 150 synchronized dialogue/subtitle segments belonging to a project.",
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "chunkIndex": {
+          "type": "number"
+        },
+        "cues": {
+          "type": "array"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "projectId",
+        "ownerId",
+        "chunkIndex",
+        "cues",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserStudioProfile"
+      },
+      "description": "Private profile and studio defaults readable and writable solely by the matching authenticated user."
+    },
+    "/users/{userId}/glossary/{entryId}": {
+      "schema": {
+        "$ref": "#/entities/UserGlossaryEntry"
+      },
+      "description": "Private custom Somali dictionary entries owned by {userId}."
+    },
+    "/projects/{projectId}": {
+      "schema": {
+        "$ref": "#/entities/VideoProject"
+      },
+      "description": "User-owned video subtitle projects scoped strictly by ownerId."
+    },
+    "/projects/{projectId}/cueChunks/{chunkId}": {
+      "schema": {
+        "$ref": "#/entities/ProjectCueChunk"
+      },
+      "description": "Bounded batches of subtitle dialogue cues belonging to a parent project."
+    }
+  }
+}

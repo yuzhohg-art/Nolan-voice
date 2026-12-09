@@ -1,0 +1,422 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isValidSubtitleStyle(style) {
+      return style is map
+        && style.keys().hasAll([
+          'fontFamily',
+          'fontSize',
+          'textColor',
+          'backgroundOpacity',
+          'position',
+          'bold',
+          'outline'
+        ])
+        && style.keys().hasOnly([
+          'fontFamily',
+          'fontSize',
+          'textColor',
+          'backgroundOpacity',
+          'position',
+          'subtitlePlacement',
+          'bold',
+          'outline',
+          'showOriginalText',
+          'wordHighlight'
+        ])
+        && style.fontFamily is string && style.fontFamily.size() >= 1 && style.fontFamily.size() <= 80
+        && style.fontSize is number && style.fontSize >= 12 && style.fontSize <= 72
+        && style.textColor is string && style.textColor.size() >= 4 && style.textColor.size() <= 20
+        && style.backgroundOpacity is number && style.backgroundOpacity >= 0 && style.backgroundOpacity <= 1
+        && style.position in ['bottom', 'middle', 'top']
+        && (!('subtitlePlacement' in style) || style.subtitlePlacement in ['below-video', 'overlay'])
+        && style.bold is bool
+        && style.outline is bool
+        && (!('showOriginalText' in style) || style.showOriginalText is bool)
+        && (!('wordHighlight' in style) || style.wordHighlight is bool);
+    }
+
+    function isValidProcessingInfo(info) {
+      return info is map
+        && info.keys().hasAll(['step', 'totalSteps', 'label', 'detail', 'progress'])
+        && info.keys().hasOnly(['step', 'totalSteps', 'label', 'detail', 'progress'])
+        && info.step is number && info.step >= 0 && info.step <= 12
+        && info.totalSteps is number && info.totalSteps >= 1 && info.totalSteps <= 12
+        && info.label is string && info.label.size() <= 160
+        && info.detail is string && info.detail.size() <= 400
+        && info.progress is number && info.progress >= 0 && info.progress <= 100;
+    }
+
+    function isValidAudioMix(mix) {
+      return mix is map
+        && mix.keys().hasAll(['removeOriginalDialogue', 'dubVolume', 'bgVolume'])
+        && mix.keys().hasOnly(['removeOriginalDialogue', 'dubVolume', 'bgVolume'])
+        && mix.removeOriginalDialogue is bool
+        && mix.dubVolume is number && mix.dubVolume >= 0 && mix.dubVolume <= 2
+        && mix.bgVolume is number && mix.bgVolume >= 0 && mix.bgVolume <= 2;
+    }
+
+    function isValidUserProfile(data) {
+      return data.keys().hasAll([
+          'uid',
+          'displayName',
+          'email',
+          'defaultDialect',
+          'defaultVoiceId',
+          'defaultVoiceProvider',
+          'defaultQuality',
+          'defaultSubtitleStyle',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'displayName',
+          'email',
+          'photoUrl',
+          'defaultDialect',
+          'defaultVoiceId',
+          'defaultVoiceProvider',
+          'defaultQuality',
+          'defaultSubtitleStyle',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.displayName is string && data.displayName.size() <= 120
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 500))
+        && data.defaultDialect in ['standard', 'northern', 'southern', 'banaadiri']
+        && data.defaultVoiceId is string && data.defaultVoiceId.size() <= 40
+        && data.defaultVoiceProvider is string && data.defaultVoiceProvider.size() <= 40
+        && data.defaultQuality in ['480p', '720p', '1080p', '4k']
+        && isValidSubtitleStyle(data.defaultSubtitleStyle)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidGlossaryEntry(data) {
+      return data.keys().hasAll([
+          'id',
+          'ownerId',
+          'sourceTerm',
+          'somaliTerm',
+          'category',
+          'caseSensitive',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'ownerId',
+          'sourceTerm',
+          'somaliTerm',
+          'category',
+          'notes',
+          'caseSensitive',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.id)
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.sourceTerm is string && data.sourceTerm.size() >= 1 && data.sourceTerm.size() <= 160
+        && data.somaliTerm is string && data.somaliTerm.size() >= 1 && data.somaliTerm.size() <= 160
+        && data.category in ['brand', 'technical', 'name', 'religious', 'general']
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 300))
+        && data.caseSensitive is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidProject(data) {
+      return data.keys().hasAll([
+          'id',
+          'ownerId',
+          'title',
+          'sourceType',
+          'originalFilename',
+          'videoUrl',
+          'durationSec',
+          'width',
+          'height',
+          'fps',
+          'fileSizeBytes',
+          'hasAudioStream',
+          'detectedLanguage',
+          'dialect',
+          'defaultVoiceId',
+          'voiceProvider',
+          'processingMode',
+          'status',
+          'processing',
+          'speakers',
+          'segmentCount',
+          'subtitleStyle',
+          'audioMix',
+          'exports',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'ownerId',
+          'title',
+          'sourceType',
+          'youtubeId',
+          'youtubeUrl',
+          'thumbnailUrl',
+          'originalFilename',
+          'videoUrl',
+          'bgAudioUrl',
+          'mixedDubUrl',
+          'durationSec',
+          'width',
+          'height',
+          'fps',
+          'fileSizeBytes',
+          'hasAudioStream',
+          'detectedLanguage',
+          'dialect',
+          'defaultVoiceId',
+          'voiceProvider',
+          'processingMode',
+          'status',
+          'processing',
+          'errorMessage',
+          'speakers',
+          'segmentCount',
+          'subtitleStyle',
+          'audioMix',
+          'exports',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.id)
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+        && data.sourceType in ['upload', 'youtube']
+        && (!('youtubeId' in data) || (data.youtubeId is string && data.youtubeId.size() <= 32))
+        && (!('youtubeUrl' in data) || (data.youtubeUrl is string && data.youtubeUrl.size() <= 300))
+        && (!('thumbnailUrl' in data) || (data.thumbnailUrl is string && data.thumbnailUrl.size() <= 500))
+        && data.originalFilename is string && data.originalFilename.size() <= 260
+        && data.videoUrl is string && data.videoUrl.size() <= 500
+        && (!('bgAudioUrl' in data) || (data.bgAudioUrl is string && data.bgAudioUrl.size() <= 500))
+        && (!('mixedDubUrl' in data) || (data.mixedDubUrl is string && data.mixedDubUrl.size() <= 500))
+        && data.durationSec is number && data.durationSec >= 0 && data.durationSec <= 15000
+        && data.width is number && data.width >= 0 && data.width <= 16384
+        && data.height is number && data.height >= 0 && data.height <= 16384
+        && data.fps is number && data.fps >= 0 && data.fps <= 240
+        && data.fileSizeBytes is number && data.fileSizeBytes >= 0
+        && data.hasAudioStream is bool
+        && data.detectedLanguage is string && data.detectedLanguage.size() <= 80
+        && data.dialect in ['standard', 'northern', 'southern', 'banaadiri']
+        && data.defaultVoiceId is string && data.defaultVoiceId.size() <= 40
+        && data.voiceProvider is string && data.voiceProvider.size() <= 40
+        && data.processingMode in ['subtitles-only', 'subtitles-and-dub']
+        && data.status in ['uploaded', 'queued', 'processing', 'completed', 'failed']
+        && isValidProcessingInfo(data.processing)
+        && (!('errorMessage' in data) || (data.errorMessage is string && data.errorMessage.size() <= 1000))
+        && data.speakers is list && data.speakers.size() <= 50
+        && (data.speakers.size() == 0 || data.speakers[0] is map)
+        && data.segmentCount is number && data.segmentCount >= 0 && data.segmentCount <= 50000
+        && isValidSubtitleStyle(data.subtitleStyle)
+        && isValidAudioMix(data.audioMix)
+        && data.exports is list && data.exports.size() <= 50
+        && (data.exports.size() == 0 || data.exports[0] is map)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCueChunk(data) {
+      return data.keys().hasAll(['projectId', 'ownerId', 'chunkIndex', 'cues', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['projectId', 'ownerId', 'chunkIndex', 'cues', 'createdAt', 'updatedAt'])
+        && isValidId(data.projectId)
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.chunkIndex is number && data.chunkIndex >= 0 && data.chunkIndex <= 500
+        && data.cues is list && data.cues.size() <= 150
+        && (data.cues.size() == 0 || data.cues[0] is map)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isUserDocOwner(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId))
+        && get(/databases/$(database)/documents/users/$(userId)).data.uid == request.auth.uid;
+    }
+
+    function isProjectDocOwner(projectId) {
+      return exists(/databases/$(database)/documents/projects/$(projectId))
+        && get(/databases/$(database)/documents/projects/$(projectId)).data.ownerId == request.auth.uid;
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == userId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'photoUrl', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly([
+            'defaultDialect',
+            'defaultVoiceId',
+            'defaultVoiceProvider',
+            'defaultQuality',
+            'defaultSubtitleStyle',
+            'updatedAt'
+          ])
+        );
+      allow delete: if isValidId(userId) && isOwner(userId);
+
+      match /glossary/{entryId} {
+        allow get: if isValidId(userId) && isValidId(entryId) && isOwner(userId) && isUserDocOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(userId)
+          && isValidId(entryId)
+          && isOwner(userId)
+          && isValidGlossaryEntry(incoming())
+          && incoming().id == entryId
+          && incoming().ownerId == userId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isUserDocOwner(userId);
+        allow update: if isValidId(userId)
+          && isValidId(entryId)
+          && isOwner(userId)
+          && isValidGlossaryEntry(incoming())
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'sourceTerm',
+            'somaliTerm',
+            'category',
+            'notes',
+            'caseSensitive',
+            'updatedAt'
+          ])
+          && isUserDocOwner(userId);
+        allow delete: if isValidId(userId) && isValidId(entryId) && isOwner(userId) && isUserDocOwner(userId);
+      }
+    }
+
+    match /projects/{projectId} {
+      allow get: if isValidId(projectId) && isVerifiedUser() && existing().ownerId == request.auth.uid;
+      allow list: if isVerifiedUser() && resource.data.ownerId == request.auth.uid;
+      allow create: if isValidId(projectId)
+        && isVerifiedUser()
+        && isValidProject(incoming())
+        && incoming().id == projectId
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(projectId)
+        && isVerifiedUser()
+        && existing().ownerId == request.auth.uid
+        && isValidProject(incoming())
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'title',
+            'dialect',
+            'defaultVoiceId',
+            'voiceProvider',
+            'processingMode',
+            'status',
+            'processing',
+            'errorMessage',
+            'bgAudioUrl',
+            'mixedDubUrl',
+            'detectedLanguage',
+            'speakers',
+            'segmentCount',
+            'subtitleStyle',
+            'audioMix',
+            'exports',
+            'durationSec',
+            'updatedAt'
+          ])
+          || incoming().diff(existing()).affectedKeys().hasOnly([
+            'subtitleStyle',
+            'dialect',
+            'title',
+            'segmentCount',
+            'updatedAt'
+          ])
+        );
+      allow delete: if isValidId(projectId) && isVerifiedUser() && existing().ownerId == request.auth.uid;
+
+      match /cueChunks/{chunkId} {
+        allow get: if isValidId(projectId) && isValidId(chunkId) && isVerifiedUser() && isProjectDocOwner(projectId);
+        allow list: if isValidId(projectId) && isVerifiedUser() && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(projectId)
+          && isValidId(chunkId)
+          && isVerifiedUser()
+          && isValidCueChunk(incoming())
+          && incoming().projectId == projectId
+          && incoming().ownerId == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isProjectDocOwner(projectId);
+        allow update: if isValidId(projectId)
+          && isValidId(chunkId)
+          && isVerifiedUser()
+          && existing().ownerId == request.auth.uid
+          && isValidCueChunk(incoming())
+          && incoming().projectId == existing().projectId
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['chunkIndex', 'cues', 'updatedAt'])
+          && isProjectDocOwner(projectId);
+        allow delete: if isValidId(projectId) && isValidId(chunkId) && isVerifiedUser() && isProjectDocOwner(projectId);
+      }
+    }
+  }
+}

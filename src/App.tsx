@@ -4,30 +4,60 @@ import {
   FolderKanban,
   Home,
   Loader2,
+  LogOut,
   Menu,
   Settings as SettingsIcon,
   Upload,
   Wrench,
   X,
 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { GlossaryView } from './components/GlossaryView';
 import { HomeView, type NavTab } from './components/HomeView';
+import { LoginScreen } from './components/LoginScreen';
 import { ProjectsView } from './components/ProjectsView';
 import { SettingsView } from './components/SettingsView';
 import { SubtitlesView } from './components/SubtitlesView';
 import { UploadView } from './components/UploadView';
 import {
+  auth,
+  onAuthStateChanged,
+  signOutStudio,
+  type User,
+} from './firebase';
+import {
+  fetchGlossary,
+  fetchMediaTokenSession,
   fetchProject,
   fetchProjects,
   fetchSettings,
   repairProject,
+  replaceGlossaryEntries,
+  restoreProjectToServer,
+  setAuthTokenProvider,
+  setMediaToken,
+  updateSettings,
 } from './lib/api';
+import {
+  clearUserProjectsFromFirestore,
+  deleteGlossaryEntryFromFirestore,
+  deleteProjectFromFirestore,
+  ensureUserProfileAndLoadSettings,
+  loadUserGlossaryFromFirestore,
+  loadUserProjectsFromFirestore,
+  saveUserSettingsToFirestore,
+  syncGlossaryEntryToFirestore,
+  syncProjectToFirestore,
+} from './lib/studioSync';
 import type {
   AppSettings,
   GlossaryEntry,
   VideoProject,
 } from './types';
+
+setAuthTokenProvider(() =>
+  auth.currentUser ? auth.currentUser.getIdToken() : Promise.resolve(null)
+);
 
 const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: typeof Home }> = [
   { id: 'home', label: 'Home', icon: Home },
@@ -40,87 +70,269 @@ const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: typeof Home }> = [
 
 const APP_LOGO_URL = '/assets/aistudio/4153f332a6d6433971df7ba6962e9a60_f4ca65db.jpg';
 
+const DEFAULT_SETTINGS: AppSettings = {
+  defaultDialect: 'standard',
+  defaultVoiceId: 'somali-male',
+  defaultVoiceProvider: 'gemini-tts',
+  defaultQuality: '1080p',
+  defaultSubtitleStyle: {
+    fontFamily: 'Plus Jakarta Sans',
+    fontSize: 28,
+    textColor: '#FFFFFF',
+    backgroundOpacity: 0.72,
+    position: 'bottom',
+    subtitlePlacement: 'below-video',
+    bold: true,
+    outline: true,
+    showOriginalText: true,
+    wordHighlight: true,
+  },
+  glossary: [],
+};
+
+function sortByUpdatedDesc(list: VideoProject[]): VideoProject[] {
+  return [...list].sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1));
+}
+
 export default function App() {
+  const [authReady, setAuthReady] = useState(false);
+  const [user, setUser] = useState<User | null>(null);
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
+  const [signingOut, setSigningOut] = useState(false);
+
   const [activeTab, setActiveTab] = useState<NavTab>('home');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [logoError, setLogoError] = useState(false);
+  const [avatarError, setAvatarError] = useState(false);
 
   const [projects, setProjects] = useState<VideoProject[]>([]);
   const [activeProject, setActiveProject] = useState<VideoProject | null>(null);
-  const [settings, setSettings] = useState<AppSettings>({
-    defaultDialect: 'standard',
-    defaultVoiceId: 'somali-male',
-    defaultVoiceProvider: 'gemini-tts',
-    defaultQuality: '1080p',
-    defaultSubtitleStyle: {
-      fontFamily: 'Plus Jakarta Sans',
-      fontSize: 28,
-      textColor: '#FFFFFF',
-      backgroundOpacity: 0.72,
-      position: 'bottom',
-      subtitlePlacement: 'below-video',
-      bold: true,
-      outline: true,
-      showOriginalText: true,
-      wordHighlight: true,
-    },
-    glossary: [],
-  });
+  const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [glossary, setGlossary] = useState<GlossaryEntry[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
   const [repairingActive, setRepairingActive] = useState(false);
   const [repairBannerMsg, setRepairBannerMsg] = useState<string | null>(null);
 
+  const glossaryRef = useRef<GlossaryEntry[]>([]);
   useEffect(() => {
+    glossaryRef.current = glossary;
+  }, [glossary]);
+
+  // Listen to Firebase authentication state and strictly reset studio state between accounts
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (fbUser) => {
+      setProjects([]);
+      setActiveProject(null);
+      setSettings(DEFAULT_SETTINGS);
+      setGlossary([]);
+      setMediaToken(null);
+      setAvatarError(false);
+      setRepairBannerMsg(null);
+
+      if (!fbUser) {
+        setUser(null);
+        setLoading(false);
+        setAuthReady(true);
+        return;
+      }
+
+      if (!fbUser.emailVerified) {
+        setUser(null);
+        setAuthNotice(
+          'Akoonkaaga email-kiisu weli lama xaqiijin (verified). Fadlan isticmaal Google account la xaqiijiyay.'
+        );
+        void signOutStudio();
+        setLoading(false);
+        setAuthReady(true);
+        return;
+      }
+
+      setAuthNotice(null);
+      setUser(fbUser);
+      setAuthReady(true);
+    });
+
+    return () => unsub();
+  }, []);
+
+  // Refresh HMAC media token periodically while signed in
+  useEffect(() => {
+    if (!user) return;
+    const interval = window.setInterval(() => {
+      void fetchMediaTokenSession().catch(() => {
+        // Ignore transient refresh failure; next request will retry
+      });
+    }, 45 * 60 * 1000);
+    return () => window.clearInterval(interval);
+  }, [user]);
+
+  // Load user-owned settings, glossary, and projects once signed in
+  useEffect(() => {
+    if (!authReady || !user) return;
+    const currentUser = user;
     let mounted = true;
-    async function init() {
+
+    async function initStudio() {
+      setLoading(true);
       try {
-        const [projList, appSettings] = await Promise.all([
+        await fetchMediaTokenSession();
+
+        const [
+          fsSettingsRes,
+          fsProjectsRes,
+          fsGlossaryRes,
+          srvProjectsRes,
+          srvSettingsRes,
+          srvGlossaryRes,
+        ] = await Promise.allSettled([
+          ensureUserProfileAndLoadSettings(currentUser, DEFAULT_SETTINGS),
+          loadUserProjectsFromFirestore(currentUser.uid),
+          loadUserGlossaryFromFirestore(currentUser.uid),
           fetchProjects(),
           fetchSettings(),
+          fetchGlossary(),
         ]);
+
         if (!mounted) return;
-        setProjects(projList);
+
+        const fsSettings =
+          fsSettingsRes.status === 'fulfilled' ? fsSettingsRes.value : DEFAULT_SETTINGS;
+        const srvSettings =
+          srvSettingsRes.status === 'fulfilled' ? srvSettingsRes.value : null;
+
+        const resolvedSettings = fsSettings ?? srvSettings ?? DEFAULT_SETTINGS;
+        if (fsSettingsRes.status === 'fulfilled') {
+          void updateSettings(fsSettings).catch(() => {});
+        }
+
+        // Merge glossary from Firestore & server
+        const fsGlossary =
+          fsGlossaryRes.status === 'fulfilled' ? fsGlossaryRes.value : [];
+        const srvGlossary =
+          srvGlossaryRes.status === 'fulfilled' ? srvGlossaryRes.value : [];
+
+        const glossaryMap = new Map<string, GlossaryEntry>();
+        for (const item of fsGlossary) glossaryMap.set(item.id, item);
+        for (const item of srvGlossary) {
+          if (!glossaryMap.has(item.id)) {
+            glossaryMap.set(item.id, item);
+            void syncGlossaryEntryToFirestore(currentUser.uid, item).catch(() => {});
+          }
+        }
+        const mergedGlossary = Array.from(glossaryMap.values());
+        if (mergedGlossary.length > srvGlossary.length) {
+          void replaceGlossaryEntries(mergedGlossary).catch(() => {});
+        }
+
+        // Merge projects from Firestore & server
+        const fsProjects =
+          fsProjectsRes.status === 'fulfilled' ? fsProjectsRes.value : [];
+        const srvProjects =
+          srvProjectsRes.status === 'fulfilled' ? srvProjectsRes.value : [];
+
+        const srvMap = new Map(srvProjects.map((p) => [p.id, p]));
+        const fsMap = new Map(fsProjects.map((p) => [p.id, p]));
+        const mergedMap = new Map<string, VideoProject>();
+
+        for (const srvProj of srvProjects) {
+          mergedMap.set(srvProj.id, srvProj);
+          const fsMatch = fsMap.get(srvProj.id);
+          const isSteady =
+            srvProj.status !== 'queued' && srvProj.status !== 'processing';
+          if (
+            isSteady &&
+            (!fsMatch || srvProj.updatedAt > fsMatch.updatedAt)
+          ) {
+            void syncProjectToFirestore(currentUser.uid, srvProj).catch(() => {});
+          }
+        }
+
+        for (const fsProj of fsProjects) {
+          const srvMatch = srvMap.get(fsProj.id);
+          if (!srvMatch) {
+            mergedMap.set(fsProj.id, fsProj);
+            void restoreProjectToServer(fsProj).catch(() => {});
+          } else if (
+            srvMatch.status !== 'queued' &&
+            srvMatch.status !== 'processing' &&
+            fsProj.updatedAt > srvMatch.updatedAt &&
+            fsProj.segments.length >= srvMatch.segments.length
+          ) {
+            mergedMap.set(fsProj.id, fsProj);
+            void restoreProjectToServer(fsProj).catch(() => {});
+          }
+        }
+
+        const mergedProjects = sortByUpdatedDesc(Array.from(mergedMap.values()));
+
+        if (!mounted) return;
+        setSettings({ ...resolvedSettings, glossary: mergedGlossary });
+        setGlossary(mergedGlossary);
+        setProjects(mergedProjects);
+
         const requestedId =
           typeof window !== 'undefined'
             ? new URLSearchParams(window.location.search).get('project')
             : null;
         const matched = requestedId
-          ? projList.find((p) => p.id === requestedId)
+          ? mergedProjects.find((p) => p.id === requestedId)
           : undefined;
         if (matched) {
           setActiveProject(matched);
           if (matched.segments.length > 0 || matched.status === 'completed') {
             setActiveTab('subtitles');
           }
-        } else if (projList.length > 0) {
-          setActiveProject(projList[0]);
+        } else if (mergedProjects.length > 0) {
+          setActiveProject(mergedProjects[0]);
         }
-        setSettings(appSettings);
-        setGlossary(appSettings.glossary ?? []);
+      } catch (err) {
+        console.error('Failed to initialize user studio:', err);
       } finally {
         if (mounted) setLoading(false);
       }
     }
-    void init();
+
+    void initStudio();
     return () => {
       mounted = false;
     };
+  }, [authReady, user]);
+
+  const applyProjectState = useCallback((project: VideoProject, isNew = false) => {
+    setProjects((prev) =>
+      isNew
+        ? [project, ...prev.filter((p) => p.id !== project.id)]
+        : prev.map((p) => (p.id === project.id ? project : p))
+    );
+    setActiveProject((cur) => (isNew || cur?.id === project.id ? project : cur));
   }, []);
 
   const handleProjectCreated = (project: VideoProject) => {
-    setProjects((prev) => [project, ...prev.filter((p) => p.id !== project.id)]);
-    setActiveProject(project);
+    applyProjectState(project, true);
+    if (user) {
+      void syncProjectToFirestore(user.uid, project).catch((err) =>
+        console.error('Failed to sync new project:', err)
+      );
+    }
   };
 
   const handleProjectUpdated = (updated: VideoProject) => {
-    setProjects((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
-    setActiveProject((cur) => (cur?.id === updated.id ? updated : cur));
+    applyProjectState(updated, false);
+    if (
+      user &&
+      updated.status !== 'queued' &&
+      updated.status !== 'processing'
+    ) {
+      void syncProjectToFirestore(user.uid, updated).catch((err) =>
+        console.error('Failed to sync updated project:', err)
+      );
+    }
   };
 
-  // Global polling for active processing jobs; auto-opens Subtitles Studio on completion
+  // Global polling for active processing jobs; only syncs to Firestore on completion or failure
   useEffect(() => {
     if (
+      !user ||
       !activeProject ||
       (activeProject.status !== 'queued' && activeProject.status !== 'processing')
     ) {
@@ -128,13 +340,19 @@ export default function App() {
     }
 
     const activeId = activeProject.id;
+    const ownerUid = user.uid;
     const timer = window.setInterval(async () => {
       try {
         const fresh = await fetchProject(activeId);
-        handleProjectUpdated(fresh);
-        if (fresh.status === 'completed') {
+        applyProjectState(fresh, false);
+        if (fresh.status === 'completed' || fresh.status === 'failed') {
           window.clearInterval(timer);
-          setActiveTab('subtitles');
+          void syncProjectToFirestore(ownerUid, fresh).catch((err) =>
+            console.error('Failed to sync finished job:', err)
+          );
+          if (fresh.status === 'completed') {
+            setActiveTab('subtitles');
+          }
         }
       } catch {
         // Ignore transient poll errors
@@ -142,7 +360,7 @@ export default function App() {
     }, 1500);
 
     return () => window.clearInterval(timer);
-  }, [activeProject?.id, activeProject?.status]);
+  }, [user, activeProject?.id, activeProject?.status, applyProjectState]);
 
   const handleSelectProject = (project: VideoProject, targetTab?: NavTab) => {
     setActiveProject(project);
@@ -160,11 +378,21 @@ export default function App() {
       }
       return next;
     });
+    if (user) {
+      void deleteProjectFromFirestore(user.uid, id).catch((err) =>
+        console.error('Failed to delete Firestore project:', err)
+      );
+    }
   };
 
   const handleAllProjectsCleared = () => {
     setProjects([]);
     setActiveProject(null);
+    if (user) {
+      void clearUserProjectsFromFirestore(user.uid).catch((err) =>
+        console.error('Failed to clear Firestore projects:', err)
+      );
+    }
   };
 
   const handleProjectsRefreshed = (freshList: VideoProject[]) => {
@@ -173,6 +401,65 @@ export default function App() {
       if (!cur) return freshList[0] ?? null;
       return freshList.find((p) => p.id === cur.id) ?? freshList[0] ?? null;
     });
+    if (user) {
+      for (const proj of freshList) {
+        if (proj.status !== 'queued' && proj.status !== 'processing') {
+          void syncProjectToFirestore(user.uid, proj).catch(() => {});
+        }
+      }
+    }
+  };
+
+  const handleGlossaryUpdated = (next: GlossaryEntry[]) => {
+    const prev = glossaryRef.current;
+    setGlossary(next);
+    setSettings((cur) => ({ ...cur, glossary: next }));
+
+    if (!user) return;
+    const prevMap = new Map(prev.map((g) => [g.id, g]));
+    const nextMap = new Map(next.map((g) => [g.id, g]));
+
+    for (const entry of next) {
+      const old = prevMap.get(entry.id);
+      if (
+        !old ||
+        old.sourceTerm !== entry.sourceTerm ||
+        old.somaliTerm !== entry.somaliTerm ||
+        old.category !== entry.category ||
+        old.notes !== entry.notes ||
+        Boolean(old.caseSensitive) !== Boolean(entry.caseSensitive)
+      ) {
+        void syncGlossaryEntryToFirestore(user.uid, entry).catch((err) =>
+          console.error('Failed to sync glossary entry:', err)
+        );
+      }
+    }
+
+    for (const old of prev) {
+      if (!nextMap.has(old.id)) {
+        void deleteGlossaryEntryFromFirestore(user.uid, old.id).catch((err) =>
+          console.error('Failed to delete glossary entry:', err)
+        );
+      }
+    }
+  };
+
+  const handleSettingsSaved = (nextSettings: AppSettings) => {
+    setSettings(nextSettings);
+    if (user) {
+      void saveUserSettingsToFirestore(user.uid, nextSettings).catch((err) =>
+        console.error('Failed to save settings to Firestore:', err)
+      );
+    }
+  };
+
+  const handleSignOut = async () => {
+    setSigningOut(true);
+    try {
+      await signOutStudio();
+    } finally {
+      setSigningOut(false);
+    }
   };
 
   const activeHasIssue = Boolean(
@@ -203,8 +490,64 @@ export default function App() {
     }
   };
 
+  if (!authReady) {
+    return (
+      <div className="min-h-screen bg-[#090A0F] text-[#F1F3F9] flex flex-col items-center justify-center gap-3">
+        <Loader2 className="w-7 h-7 animate-spin text-[#7C5CFF]" />
+        <div className="text-xs text-[#8D95B0]">Hubinta akoonkaaga Studio...</div>
+      </div>
+    );
+  }
+
+  if (!user) {
+    return <LoginScreen externalError={authNotice} />;
+  }
+
   const currentNavLabel =
     NAV_ITEMS.find((n) => n.id === activeTab)?.label ?? 'Home';
+  const userInitial = (user.displayName || user.email || 'U')
+    .trim()
+    .charAt(0)
+    .toUpperCase();
+
+  const renderUserAccountCard = () => (
+    <div className="p-3.5 border-t border-white/10 space-y-2.5">
+      <div className="flex items-center gap-2.5 min-w-0">
+        {user.photoURL && !avatarError ? (
+          <img
+            src={user.photoURL}
+            alt={user.displayName || 'Account'}
+            referrerPolicy="no-referrer"
+            onError={() => setAvatarError(true)}
+            className="w-8 h-8 rounded-lg object-cover ring-1 ring-white/15 shrink-0"
+          />
+        ) : (
+          <div className="w-8 h-8 rounded-lg bg-[#7C5CFF]/25 border border-[#7C5CFF]/40 flex items-center justify-center text-xs font-bold text-white shrink-0">
+            {userInitial}
+          </div>
+        )}
+        <div className="min-w-0 flex-1">
+          <div className="text-xs font-semibold text-white truncate">
+            {user.displayName || 'Studio User'}
+          </div>
+          <div className="text-[11px] text-[#8D95B0] truncate">{user.email}</div>
+        </div>
+      </div>
+      <button
+        type="button"
+        disabled={signingOut}
+        onClick={handleSignOut}
+        className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg border border-white/10 bg-[#151824] hover:bg-white/10 text-xs font-medium text-[#D7DCF0] transition-colors whitespace-nowrap disabled:opacity-60 cursor-pointer"
+      >
+        {signingOut ? (
+          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+        ) : (
+          <LogOut className="w-3.5 h-3.5" />
+        )}
+        Ka bax (Sign Out)
+      </button>
+    </div>
+  );
 
   return (
     <div className="min-h-screen bg-[#090A0F] text-[#F1F3F9] flex">
@@ -256,7 +599,7 @@ export default function App() {
         </nav>
 
         {activeProject && (
-          <div className="p-4 border-t border-white/10 space-y-1">
+          <div className="px-4 py-3 border-t border-white/10 space-y-1">
             <div className="text-[11px] text-[#7D859E]">Active Project</div>
             <div className="text-xs font-medium text-white truncate">
               {activeProject.title}
@@ -266,6 +609,8 @@ export default function App() {
             </div>
           </div>
         )}
+
+        {renderUserAccountCard()}
       </aside>
 
       {/* Mobile Drawer Navigation */}
@@ -300,7 +645,7 @@ export default function App() {
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <nav className="flex-1 p-3 space-y-1">
+            <nav className="flex-1 p-3 space-y-1 overflow-y-auto">
               {NAV_ITEMS.map((item) => {
                 const Icon = item.icon;
                 const active = activeTab === item.id;
@@ -324,6 +669,7 @@ export default function App() {
                 );
               })}
             </nav>
+            {renderUserAccountCard()}
           </aside>
         </div>
       )}
@@ -448,10 +794,7 @@ export default function App() {
                 <GlossaryView
                   glossary={glossary}
                   activeProject={activeProject}
-                  onGlossaryUpdated={(next) => {
-                    setGlossary(next);
-                    setSettings((cur) => ({ ...cur, glossary: next }));
-                  }}
+                  onGlossaryUpdated={handleGlossaryUpdated}
                   onProjectUpdated={handleProjectUpdated}
                   onNavigate={setActiveTab}
                 />
@@ -469,7 +812,7 @@ export default function App() {
               {activeTab === 'settings' && (
                 <SettingsView
                   settings={settings}
-                  onSettingsSaved={setSettings}
+                  onSettingsSaved={handleSettingsSaved}
                   onAllCleared={handleAllProjectsCleared}
                   onProjectsRefreshed={handleProjectsRefreshed}
                 />

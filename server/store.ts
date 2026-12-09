@@ -9,6 +9,7 @@ import type {
 
 export const ROOT_DIR = process.cwd();
 export const DATA_DIR = path.resolve(ROOT_DIR, 'data');
+export const USERS_DATA_DIR = path.resolve(DATA_DIR, 'users');
 export const UPLOADS_DIR = path.resolve(ROOT_DIR, 'uploads');
 export const WORK_DIR = path.resolve(ROOT_DIR, 'work');
 export const OUTPUTS_DIR = path.resolve(ROOT_DIR, 'outputs');
@@ -39,7 +40,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
 };
 
 export function ensureDirectories(): void {
-  for (const dir of [DATA_DIR, UPLOADS_DIR, WORK_DIR, OUTPUTS_DIR]) {
+  for (const dir of [DATA_DIR, USERS_DATA_DIR, UPLOADS_DIR, WORK_DIR, OUTPUTS_DIR]) {
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true });
     }
@@ -66,6 +67,13 @@ export function validateProjectId(id: string): string {
   return id;
 }
 
+export function validateUserId(uid: string): string {
+  if (!/^[a-zA-Z0-9_-]{4,128}$/.test(uid)) {
+    throw new Error('Invalid user identifier.');
+  }
+  return uid;
+}
+
 function readJsonFile<T>(filePath: string, fallback: T): T {
   try {
     if (!fs.existsSync(filePath)) return fallback;
@@ -79,6 +87,7 @@ function readJsonFile<T>(filePath: string, fallback: T): T {
 
 function writeJsonAtomic(filePath: string, data: unknown): void {
   ensureDirectories();
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const tmpPath = `${filePath}.${process.pid}.tmp`;
   fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf-8');
   fs.renameSync(tmpPath, filePath);
@@ -94,9 +103,33 @@ export function getAllProjects(): VideoProject[] {
   return projectsCache;
 }
 
+export function getProjectsForUser(uid: string): VideoProject[] {
+  const safeUid = validateUserId(uid);
+  return getAllProjects().filter((p) => p.ownerId === safeUid);
+}
+
 export function getProjectById(id: string): VideoProject | undefined {
   const safeId = validateProjectId(id);
   return getAllProjects().find((p) => p.id === safeId);
+}
+
+export function getProjectForUser(id: string, uid: string): VideoProject | undefined {
+  const safeUid = validateUserId(uid);
+  const project = getProjectById(id);
+  if (!project || project.ownerId !== safeUid) return undefined;
+  return project;
+}
+
+export function isUploadOwnedByUser(filename: string, uid: string): boolean {
+  const safeUid = validateUserId(uid);
+  const target = path.basename(filename);
+  return getAllProjects().some(
+    (p) =>
+      p.ownerId === safeUid &&
+      typeof p.videoUrl === 'string' &&
+      p.videoUrl.startsWith('/media/uploads/') &&
+      path.basename(p.videoUrl) === target
+  );
 }
 
 export function saveProject(project: VideoProject): VideoProject {
@@ -126,19 +159,9 @@ export function updateProject(
   return saveProject(next);
 }
 
-export function deleteProjectById(id: string): boolean {
-  const safeId = validateProjectId(id);
-  const list = getAllProjects();
-  const existing = list.find((p) => p.id === safeId);
-  if (!existing) return false;
-
-  const filtered = list.filter((p) => p.id !== safeId);
-  projectsCache = filtered;
-  writeJsonAtomic(PROJECTS_FILE, filtered);
-
-  // Clean up associated directories/files safely
-  const projectWorkDir = resolveSafePath(WORK_DIR, safeId);
-  const projectOutDir = resolveSafePath(OUTPUTS_DIR, safeId);
+function removeProjectArtifacts(existing: VideoProject): void {
+  const projectWorkDir = resolveSafePath(WORK_DIR, existing.id);
+  const projectOutDir = resolveSafePath(OUTPUTS_DIR, existing.id);
   for (const dir of [projectWorkDir, projectOutDir]) {
     if (fs.existsSync(dir)) {
       fs.rmSync(dir, { recursive: true, force: true });
@@ -154,7 +177,41 @@ export function deleteProjectById(id: string): boolean {
       // Ignore cleanup errors
     }
   }
+}
+
+export function deleteProjectById(id: string): boolean {
+  const safeId = validateProjectId(id);
+  const list = getAllProjects();
+  const existing = list.find((p) => p.id === safeId);
+  if (!existing) return false;
+
+  const filtered = list.filter((p) => p.id !== safeId);
+  projectsCache = filtered;
+  writeJsonAtomic(PROJECTS_FILE, filtered);
+  removeProjectArtifacts(existing);
   return true;
+}
+
+export function deleteProjectForUser(id: string, uid: string): boolean {
+  const safeId = validateProjectId(id);
+  const safeUid = validateUserId(uid);
+  const existing = getProjectById(safeId);
+  if (!existing || existing.ownerId !== safeUid) return false;
+  return deleteProjectById(safeId);
+}
+
+export function clearUserProjectsAndMedia(uid: string): void {
+  const safeUid = validateUserId(uid);
+  ensureDirectories();
+  const list = getAllProjects();
+  const owned = list.filter((p) => p.ownerId === safeUid);
+  const remaining = list.filter((p) => p.ownerId !== safeUid);
+
+  projectsCache = remaining;
+  writeJsonAtomic(PROJECTS_FILE, remaining);
+  for (const proj of owned) {
+    removeProjectArtifacts(proj);
+  }
 }
 
 export function clearAllProjectsAndMedia(): void {
@@ -170,9 +227,16 @@ export function clearAllProjectsAndMedia(): void {
   }
 }
 
-export function getSettings(): AppSettings {
+function getUserSettingsFile(uid?: string): string {
+  if (!uid) return SETTINGS_FILE;
+  const safeUid = validateUserId(uid);
+  return resolveSafePath(USERS_DATA_DIR, path.join(safeUid, 'settings.json'));
+}
+
+export function getSettings(uid?: string): AppSettings {
   ensureDirectories();
-  const stored = readJsonFile<Partial<AppSettings>>(SETTINGS_FILE, {});
+  const filePath = getUserSettingsFile(uid);
+  const stored = readJsonFile<Partial<AppSettings>>(filePath, {});
   return {
     ...DEFAULT_SETTINGS,
     ...stored,
@@ -184,22 +248,22 @@ export function getSettings(): AppSettings {
   };
 }
 
-export function saveSettings(next: AppSettings): AppSettings {
+export function saveSettings(next: AppSettings, uid?: string): AppSettings {
+  const filePath = getUserSettingsFile(uid);
   const normalized: AppSettings = {
     ...next,
     glossary: Array.isArray(next.glossary) ? next.glossary : [],
   };
-  writeJsonAtomic(SETTINGS_FILE, normalized);
+  writeJsonAtomic(filePath, normalized);
   return normalized;
 }
 
-export function getGlossary(): GlossaryEntry[] {
-  return getSettings().glossary ?? [];
+export function getGlossary(uid?: string): GlossaryEntry[] {
+  return getSettings(uid).glossary ?? [];
 }
 
-export function saveGlossary(entries: GlossaryEntry[]): GlossaryEntry[] {
-  const current = getSettings();
-  const saved = saveSettings({ ...current, glossary: entries });
+export function saveGlossary(entries: GlossaryEntry[], uid?: string): GlossaryEntry[] {
+  const current = getSettings(uid);
+  const saved = saveSettings({ ...current, glossary: entries }, uid);
   return saved.glossary ?? [];
 }
-

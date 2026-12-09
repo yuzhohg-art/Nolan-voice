@@ -28,10 +28,15 @@ import {
   segmentMatchesGlossary,
 } from './server/gemini.ts';
 import {
+  createMediaToken,
+  requireAuth,
+  resolveMediaRequestUid,
+} from './server/auth.ts';
+import {
   enqueueProjectJob,
   recoverOrphanedJobsOnStartup,
-  repairAllStudio,
   repairSingleProject,
+  repairUserStudio,
 } from './server/jobQueue.ts';
 import {
   buildMixedDubAudio,
@@ -46,14 +51,16 @@ import {
   MAX_MOVIE_DURATION_SEC,
 } from './server/youtube.ts';
 import {
-  clearAllProjectsAndMedia,
+  clearUserProjectsAndMedia,
   DEFAULT_SUBTITLE_STYLE,
-  deleteProjectById,
+  deleteProjectForUser,
   ensureDirectories,
-  getAllProjects,
   getGlossary,
   getProjectById,
+  getProjectForUser,
+  getProjectsForUser,
   getSettings,
+  isUploadOwnedByUser,
   OUTPUTS_DIR,
   resolveSafePath,
   saveGlossary,
@@ -119,10 +126,20 @@ const upload = multer({
   },
 });
 
-// Confined media delivery routes with Range request support via res.sendFile
-app.get('/media/uploads/:filename', (req, res) => {
+// Confined & owner-verified media delivery routes with Range request support via res.sendFile
+app.get('/media/uploads/:filename', async (req, res) => {
   try {
-    const filePath = resolveSafePath(UPLOADS_DIR, path.basename(req.params.filename));
+    const uid = await resolveMediaRequestUid(req);
+    if (!uid) {
+      res.status(401).json({ error: 'Authentication required for media access.' });
+      return;
+    }
+    const safeName = path.basename(req.params.filename);
+    if (!isUploadOwnedByUser(safeName, uid)) {
+      res.status(403).json({ error: 'Access denied to this media file.' });
+      return;
+    }
+    const filePath = resolveSafePath(UPLOADS_DIR, safeName);
     if (!fs.existsSync(filePath)) {
       res.status(404).json({ error: 'Media file not found.' });
       return;
@@ -133,9 +150,18 @@ app.get('/media/uploads/:filename', (req, res) => {
   }
 });
 
-app.get('/media/work/:projectId/*', (req, res) => {
+app.get('/media/work/:projectId/*', async (req, res) => {
   try {
+    const uid = await resolveMediaRequestUid(req);
+    if (!uid) {
+      res.status(401).json({ error: 'Authentication required for media access.' });
+      return;
+    }
     const projectId = validateProjectId(req.params.projectId);
+    if (!getProjectForUser(projectId, uid)) {
+      res.status(403).json({ error: 'Access denied to project audio.' });
+      return;
+    }
     const wildcard = (req.params as Record<string, string>)[0] || '';
     const projectDir = resolveSafePath(WORK_DIR, projectId);
     const filePath = resolveSafePath(projectDir, wildcard);
@@ -149,9 +175,18 @@ app.get('/media/work/:projectId/*', (req, res) => {
   }
 });
 
-app.get('/media/outputs/:projectId/:filename', (req, res) => {
+app.get('/media/outputs/:projectId/:filename', async (req, res) => {
   try {
+    const uid = await resolveMediaRequestUid(req);
+    if (!uid) {
+      res.status(401).json({ error: 'Authentication required for export download.' });
+      return;
+    }
     const projectId = validateProjectId(req.params.projectId);
+    if (!getProjectForUser(projectId, uid)) {
+      res.status(403).json({ error: 'Access denied to project export.' });
+      return;
+    }
     const projectOutDir = resolveSafePath(OUTPUTS_DIR, projectId);
     const filePath = resolveSafePath(projectOutDir, path.basename(req.params.filename));
     if (!fs.existsSync(filePath)) {
@@ -168,24 +203,38 @@ app.get('/media/outputs/:projectId/:filename', (req, res) => {
   }
 });
 
-// Health & capabilities
+// Health & auth session helpers
 app.get('/api/health', (_req, res) => {
   res.json({
     ok: true,
     geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
-    providers: getVoiceProviderStatuses(),
+  });
+});
+
+app.get('/api/auth/media-token', requireAuth, (req, res) => {
+  const user = req.authUser!;
+  const { token, expiresAt } = createMediaToken(user.uid);
+  res.json({
+    mediaToken: token,
+    expiresAt,
+    user: {
+      uid: user.uid,
+      email: user.email,
+      displayName: user.name,
+      photoURL: user.picture,
+    },
   });
 });
 
 // Voice library & real audition synthesis
-app.get('/api/voices', (_req, res) => {
+app.get('/api/voices', requireAuth, (_req, res) => {
   res.json({
     voices: VOICE_OPTIONS,
     providers: getVoiceProviderStatuses(),
   });
 });
 
-app.post('/api/voices/preview', async (req, res) => {
+app.post('/api/voices/preview', requireAuth, async (req, res) => {
   try {
     const { text, voiceId, dialect, emotion, provider } = req.body as {
       text?: string;
@@ -219,14 +268,15 @@ app.post('/api/voices/preview', async (req, res) => {
   }
 });
 
-// App Settings
-app.get('/api/settings', (_req, res) => {
-  res.json(getSettings());
+// App Settings (per authenticated user)
+app.get('/api/settings', requireAuth, (req, res) => {
+  res.json(getSettings(req.authUser!.uid));
 });
 
-app.put('/api/settings', (req, res) => {
+app.put('/api/settings', requireAuth, (req, res) => {
+  const uid = req.authUser!.uid;
   const incoming = req.body as Partial<AppSettings>;
-  const current = getSettings();
+  const current = getSettings(uid);
   const next: AppSettings = {
     defaultDialect: incoming.defaultDialect ?? current.defaultDialect,
     defaultVoiceId: incoming.defaultVoiceId ?? current.defaultVoiceId,
@@ -238,10 +288,10 @@ app.put('/api/settings', (req, res) => {
     },
     glossary: incoming.glossary ?? current.glossary ?? [],
   };
-  res.json(saveSettings(next));
+  res.json(saveSettings(next, uid));
 });
 
-// Custom Glossary / Dictionary CRUD
+// Custom Glossary / Dictionary CRUD (per authenticated user)
 const VALID_GLOSSARY_CATEGORIES = new Set<GlossaryCategory>([
   'brand',
   'technical',
@@ -250,11 +300,11 @@ const VALID_GLOSSARY_CATEGORIES = new Set<GlossaryCategory>([
   'general',
 ]);
 
-app.get('/api/glossary', (_req, res) => {
-  res.json({ glossary: getGlossary() });
+app.get('/api/glossary', requireAuth, (req, res) => {
+  res.json({ glossary: getGlossary(req.authUser!.uid) });
 });
 
-app.post('/api/glossary', (req, res) => {
+app.post('/api/glossary', requireAuth, (req, res) => {
   const body = (req.body ?? {}) as {
     id?: string;
     sourceTerm?: string;
@@ -277,7 +327,8 @@ app.post('/api/glossary', (req, res) => {
   const notes = (body.notes ?? '').trim() || undefined;
   const caseSensitive = Boolean(body.caseSensitive);
 
-  const current = getGlossary();
+  const uid = req.authUser!.uid;
+  const current = getGlossary(uid);
   const existingIdx = body.id
     ? current.findIndex((item) => item.id === body.id)
     : current.findIndex(
@@ -310,11 +361,12 @@ app.post('/api/glossary', (req, res) => {
     updatedList = [savedEntry, ...current];
   }
 
-  const glossary = saveGlossary(updatedList);
+  const glossary = saveGlossary(updatedList, uid);
   res.status(existingIdx >= 0 ? 200 : 201).json({ entry: savedEntry, glossary });
 });
 
-app.put('/api/glossary', (req, res) => {
+app.put('/api/glossary', requireAuth, (req, res) => {
+  const uid = req.authUser!.uid;
   const body = (req.body ?? {}) as { entries?: Array<Partial<GlossaryEntry>> };
   if (!Array.isArray(body.entries)) {
     res.status(400).json({ error: 'entries array is required.' });
@@ -347,29 +399,103 @@ app.put('/api/glossary', (req, res) => {
     });
   }
 
-  const glossary = saveGlossary(sanitized);
+  const glossary = saveGlossary(sanitized, uid);
   res.json({ glossary });
 });
 
-app.delete('/api/glossary/:entryId', (req, res) => {
-  const current = getGlossary();
+app.delete('/api/glossary/:entryId', requireAuth, (req, res) => {
+  const uid = req.authUser!.uid;
+  const current = getGlossary(uid);
   const next = current.filter((item) => item.id !== req.params.entryId);
   if (next.length === current.length) {
     res.status(404).json({ error: 'Glossary entry not found.' });
     return;
   }
-  const glossary = saveGlossary(next);
+  const glossary = saveGlossary(next, uid);
   res.json({ ok: true, glossary });
 });
 
-// Projects CRUD
-app.get('/api/projects', (_req, res) => {
-  res.json({ projects: getAllProjects() });
+// Projects CRUD (strictly scoped per authenticated owner)
+app.get('/api/projects', requireAuth, (req, res) => {
+  res.json({ projects: getProjectsForUser(req.authUser!.uid) });
 });
 
-app.get('/api/projects/:id', (req, res) => {
+app.post('/api/projects/restore', requireAuth, (req, res) => {
   try {
-    const project = getProjectById(req.params.id);
+    const uid = req.authUser!.uid;
+    const incoming = (req.body ?? {}) as { project?: Partial<VideoProject> };
+    const raw = incoming.project;
+    if (!raw || typeof raw.id !== 'string') {
+      res.status(400).json({ error: 'Project payload with valid id is required.' });
+      return;
+    }
+    const safeId = validateProjectId(raw.id);
+    const existing = getProjectById(safeId);
+    if (existing) {
+      if (existing.ownerId && existing.ownerId !== uid) {
+        res.status(403).json({ error: 'Access denied to this project.' });
+        return;
+      }
+      res.json({ project: existing });
+      return;
+    }
+
+    const restored: VideoProject = {
+      id: safeId,
+      ownerId: uid,
+      title: (raw.title ?? 'Untitled Video').trim() || 'Untitled Video',
+      sourceType: raw.sourceType === 'youtube' ? 'youtube' : 'upload',
+      youtubeId: raw.youtubeId,
+      youtubeUrl: raw.youtubeUrl,
+      thumbnailUrl: raw.thumbnailUrl,
+      originalFilename: raw.originalFilename || `${safeId}.mp4`,
+      videoUrl: raw.videoUrl || '',
+      bgAudioUrl: raw.bgAudioUrl,
+      mixedDubUrl: raw.mixedDubUrl,
+      durationSec: Number(raw.durationSec) || 0,
+      width: Number(raw.width) || 1280,
+      height: Number(raw.height) || 720,
+      fps: Number(raw.fps) || 30,
+      fileSizeBytes: Number(raw.fileSizeBytes) || 0,
+      hasAudioStream: Boolean(raw.hasAudioStream),
+      detectedLanguage: raw.detectedLanguage || 'Unknown',
+      dialect: raw.dialect ?? 'standard',
+      defaultVoiceId: raw.defaultVoiceId ?? 'somali-male',
+      voiceProvider: raw.voiceProvider ?? 'gemini-tts',
+      processingMode: raw.processingMode ?? 'subtitles-only',
+      status: raw.status ?? 'completed',
+      processing: raw.processing ?? {
+        step: 6,
+        totalSteps: 6,
+        label: 'Restored from cloud workspace',
+        detail: 'Synced from your personal account.',
+        progress: 100,
+      },
+      errorMessage: raw.errorMessage,
+      speakers: Array.isArray(raw.speakers) ? raw.speakers : [],
+      segments: Array.isArray(raw.segments) ? raw.segments : [],
+      subtitleStyle: raw.subtitleStyle ?? { ...DEFAULT_SUBTITLE_STYLE },
+      audioMix: raw.audioMix ?? {
+        removeOriginalDialogue: true,
+        dubVolume: 1.0,
+        bgVolume: 0.45,
+      },
+      exports: Array.isArray(raw.exports) ? raw.exports : [],
+      createdAt: raw.createdAt || new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+
+    const saved = saveProject(restored);
+    res.json({ project: saved });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Could not restore project.';
+    res.status(400).json({ error: message });
+  }
+});
+
+app.get('/api/projects/:id', requireAuth, (req, res) => {
+  try {
+    const project = getProjectForUser(req.params.id, req.authUser!.uid);
     if (!project) {
       res.status(404).json({ error: 'Project not found.' });
       return;
@@ -380,9 +506,9 @@ app.get('/api/projects/:id', (req, res) => {
   }
 });
 
-app.delete('/api/projects/:id', (req, res) => {
+app.delete('/api/projects/:id', requireAuth, (req, res) => {
   try {
-    const removed = deleteProjectById(req.params.id);
+    const removed = deleteProjectForUser(req.params.id, req.authUser!.uid);
     if (!removed) {
       res.status(404).json({ error: 'Project not found.' });
       return;
@@ -393,9 +519,9 @@ app.delete('/api/projects/:id', (req, res) => {
   }
 });
 
-app.delete('/api/projects', (_req, res) => {
+app.delete('/api/projects', requireAuth, (req, res) => {
   try {
-    clearAllProjectsAndMedia();
+    clearUserProjectsAndMedia(req.authUser!.uid);
     res.json({ ok: true });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Failed to clear studio data.';
@@ -404,14 +530,15 @@ app.delete('/api/projects', (_req, res) => {
 });
 
 // Upload video & inspect media metadata
-app.post('/api/projects/upload', upload.single('video'), async (req, res) => {
+app.post('/api/projects/upload', requireAuth, upload.single('video'), async (req, res) => {
   try {
+    const uid = req.authUser!.uid;
     if (!req.file) {
       res.status(400).json({ error: 'No video file uploaded.' });
       return;
     }
 
-    const settings = getSettings();
+    const settings = getSettings(uid);
     const projectId = `nv_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
     const meta = await probeMedia(req.file.path);
 
@@ -442,6 +569,7 @@ app.post('/api/projects/upload', upload.single('video'), async (req, res) => {
 
     const project: VideoProject = {
       id: projectId,
+      ownerId: uid,
       title,
       sourceType: 'upload',
       originalFilename: req.file.originalname,
@@ -487,8 +615,9 @@ app.post('/api/projects/upload', upload.single('video'), async (req, res) => {
 });
 
 // Import YouTube video link (up to 3 hours) & inspect metadata
-app.post('/api/projects/youtube', async (req, res) => {
+app.post('/api/projects/youtube', requireAuth, async (req, res) => {
   try {
+    const uid = req.authUser!.uid;
     const body = (req.body ?? {}) as {
       url?: string;
       title?: string;
@@ -505,12 +634,13 @@ app.post('/api/projects/youtube', async (req, res) => {
     }
 
     const info = await fetchYouTubeVideoInfo(rawUrl);
-    const settings = getSettings();
+    const settings = getSettings(uid);
     const projectId = `nv_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
     const title = (body.title ?? '').trim() || info.title;
 
     const project: VideoProject = {
       id: projectId,
+      ownerId: uid,
       title,
       sourceType: 'youtube',
       youtubeId: info.videoId,
@@ -559,9 +689,9 @@ app.post('/api/projects/youtube', async (req, res) => {
 });
 
 // Start AI transcription, Somali translation, and Somali voice dubbing job
-app.post('/api/projects/:id/process', (req, res) => {
+app.post('/api/projects/:id/process', requireAuth, (req, res) => {
   try {
-    const project = getProjectById(req.params.id);
+    const project = getProjectForUser(req.params.id, req.authUser!.uid);
     if (!project) {
       res.status(404).json({ error: 'Project not found.' });
       return;
@@ -591,9 +721,9 @@ app.post('/api/projects/:id/process', (req, res) => {
 });
 
 // Auto-repair a project (reprocess failed/stuck job or repair missing dub clips & background audio mix)
-app.post('/api/projects/:id/repair', async (req, res) => {
+app.post('/api/projects/:id/repair', requireAuth, async (req, res) => {
   try {
-    const result = await repairSingleProject(req.params.id);
+    const result = await repairSingleProject(req.params.id, req.authUser!.uid);
     res.json(result);
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Auto-repair failed.';
@@ -601,10 +731,10 @@ app.post('/api/projects/:id/repair', async (req, res) => {
   }
 });
 
-// One-tap studio-wide repair: clean temp artifacts, recover stuck tasks, and retry failed empty jobs
-app.post('/api/system/repair', (_req, res) => {
+// One-tap studio-wide repair for the signed-in user's workspace
+app.post('/api/system/repair', requireAuth, (req, res) => {
   try {
-    const result = repairAllStudio();
+    const result = repairUserStudio(req.authUser!.uid);
     res.json({ ok: true, ...result });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'System auto-repair failed.';
@@ -613,8 +743,14 @@ app.post('/api/system/repair', (_req, res) => {
 });
 
 // Patch project metadata, subtitle style, segments, speakers, audioMix
-app.patch('/api/projects/:id', (req, res) => {
+app.patch('/api/projects/:id', requireAuth, (req, res) => {
   try {
+    const existing = getProjectForUser(req.params.id, req.authUser!.uid);
+    if (!existing) {
+      res.status(404).json({ error: 'Project not found.' });
+      return;
+    }
+
     const body = req.body as Partial<{
       title: string;
       dialect: SomaliDialect;
@@ -626,7 +762,7 @@ app.patch('/api/projects/:id', (req, res) => {
       segments: DialogueSegment[];
     }>;
 
-    const updated = updateProject(req.params.id, (cur) => ({
+    const updated = updateProject(existing.id, (cur) => ({
       ...cur,
       title: body.title !== undefined ? body.title.trim() || cur.title : cur.title,
       dialect: body.dialect ?? cur.dialect,
@@ -648,9 +784,10 @@ app.patch('/api/projects/:id', (req, res) => {
 });
 
 // Retranslate lines into chosen Somali dialect
-app.post('/api/projects/:id/retranslate', async (req, res) => {
+app.post('/api/projects/:id/retranslate', requireAuth, async (req, res) => {
   try {
-    const project = getProjectById(req.params.id);
+    const uid = req.authUser!.uid;
+    const project = getProjectForUser(req.params.id, uid);
     if (!project) {
       res.status(404).json({ error: 'Project not found.' });
       return;
@@ -661,7 +798,7 @@ app.post('/api/projects/:id/retranslate', async (req, res) => {
 
     const translated = await retranslateLinesToSomali({
       dialect: targetDialect,
-      glossary: getGlossary(),
+      glossary: getGlossary(uid),
       lines: project.segments.map((s) => ({
         id: s.id,
         originalText: s.originalText,
@@ -688,15 +825,16 @@ app.post('/api/projects/:id/retranslate', async (req, res) => {
 });
 
 // Apply custom glossary terms to an existing project's subtitles (AI grammar-aware or instant replace)
-app.post('/api/projects/:id/apply-glossary', async (req, res) => {
+app.post('/api/projects/:id/apply-glossary', requireAuth, async (req, res) => {
   try {
-    const project = getProjectById(req.params.id);
+    const uid = req.authUser!.uid;
+    const project = getProjectForUser(req.params.id, uid);
     if (!project) {
       res.status(404).json({ error: 'Project not found.' });
       return;
     }
 
-    const glossary = getGlossary();
+    const glossary = getGlossary(uid);
     if (glossary.length === 0) {
       res.status(400).json({ error: 'Your custom glossary is empty. Add terms first.' });
       return;
@@ -760,9 +898,9 @@ app.post('/api/projects/:id/apply-glossary', async (req, res) => {
 });
 
 // Auto-optimize subtitle timing: eliminate overlaps, snap flicker gaps, and split overly long lines
-app.post('/api/projects/:id/subtitle-auto-sync', (req, res) => {
+app.post('/api/projects/:id/subtitle-auto-sync', requireAuth, (req, res) => {
   try {
-    const project = getProjectById(req.params.id);
+    const project = getProjectForUser(req.params.id, req.authUser!.uid);
     if (!project) {
       res.status(404).json({ error: 'Project not found.' });
       return;
@@ -793,9 +931,10 @@ app.post('/api/projects/:id/subtitle-auto-sync', (req, res) => {
 });
 
 // AI-polish Somali subtitles for reading speed (concise), Somali spelling/grammar, or natural idioms
-app.post('/api/projects/:id/subtitle-ai-polish', async (req, res) => {
+app.post('/api/projects/:id/subtitle-ai-polish', requireAuth, async (req, res) => {
   try {
-    const project = getProjectById(req.params.id);
+    const uid = req.authUser!.uid;
+    const project = getProjectForUser(req.params.id, uid);
     if (!project) {
       res.status(404).json({ error: 'Project not found.' });
       return;
@@ -825,7 +964,7 @@ app.post('/api/projects/:id/subtitle-ai-polish', async (req, res) => {
     const polished = await polishSubtitleLines({
       dialect: project.dialect,
       mode: polishMode,
-      glossary: getGlossary(),
+      glossary: getGlossary(uid),
       lines: targetSegments.map((s) => ({
         id: s.id,
         originalText: s.originalText,
@@ -856,9 +995,10 @@ app.post('/api/projects/:id/subtitle-ai-polish', async (req, res) => {
 });
 
 // Refine a single subtitle line using full neighboring context and custom glossary
-app.post('/api/projects/:id/segments/:segmentId/refine', async (req, res) => {
+app.post('/api/projects/:id/segments/:segmentId/refine', requireAuth, async (req, res) => {
   try {
-    const project = getProjectById(req.params.id);
+    const uid = req.authUser!.uid;
+    const project = getProjectForUser(req.params.id, uid);
     if (!project) {
       res.status(404).json({ error: 'Project not found.' });
       return;
@@ -882,7 +1022,7 @@ app.post('/api/projects/:id/segments/:segmentId/refine', async (req, res) => {
         idx < project.segments.length - 1 ? project.segments[idx + 1].somaliText : undefined,
       dialect: body.dialect ?? project.dialect,
       instruction: body.instruction,
-      glossary: getGlossary(),
+      glossary: getGlossary(uid),
     });
 
     const updated = updateProject(project.id, (cur) => ({
@@ -901,9 +1041,9 @@ app.post('/api/projects/:id/segments/:segmentId/refine', async (req, res) => {
 });
 
 // Regenerate a single sentence's Somali AI dubbing audio & rebuild mix
-app.post('/api/projects/:id/segments/:segmentId/regenerate', async (req, res) => {
+app.post('/api/projects/:id/segments/:segmentId/regenerate', requireAuth, async (req, res) => {
   try {
-    const project = getProjectById(req.params.id);
+    const project = getProjectForUser(req.params.id, req.authUser!.uid);
     if (!project) {
       res.status(404).json({ error: 'Project not found.' });
       return;
@@ -1005,9 +1145,9 @@ app.post('/api/projects/:id/segments/:segmentId/regenerate', async (req, res) =>
 });
 
 // Rebuild dubbing mix after audioMix slider changes or speaker voice updates
-app.post('/api/projects/:id/remix', async (req, res) => {
+app.post('/api/projects/:id/remix', requireAuth, async (req, res) => {
   try {
-    const project = getProjectById(req.params.id);
+    const project = getProjectForUser(req.params.id, req.authUser!.uid);
     if (!project) {
       res.status(404).json({ error: 'Project not found.' });
       return;
@@ -1063,9 +1203,9 @@ app.post('/api/projects/:id/remix', async (req, res) => {
 });
 
 // Regenerate Somali dub clips for a specific speaker or all pending/modified segments
-app.post('/api/projects/:id/redub', async (req, res) => {
+app.post('/api/projects/:id/redub', requireAuth, async (req, res) => {
   try {
-    const project = getProjectById(req.params.id);
+    const project = getProjectForUser(req.params.id, req.authUser!.uid);
     if (!project) {
       res.status(404).json({ error: 'Project not found.' });
       return;
@@ -1180,9 +1320,9 @@ app.post('/api/projects/:id/redub', async (req, res) => {
 });
 
 // Export Video or Subtitle Files
-app.post('/api/projects/:id/export', async (req, res) => {
+app.post('/api/projects/:id/export', requireAuth, async (req, res) => {
   try {
-    const project = getProjectById(req.params.id);
+    const project = getProjectForUser(req.params.id, req.authUser!.uid);
     if (!project) {
       res.status(404).json({ error: 'Project not found.' });
       return;
