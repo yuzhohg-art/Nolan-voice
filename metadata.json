@@ -1,0 +1,6 @@
+{
+  "name": "NOLAN VOICE",
+  "description": "AI-powered video translation, Somali subtitle, and Somali voice dubbing studio.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
