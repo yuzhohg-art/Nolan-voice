@@ -30,6 +30,12 @@ service cloud.firestore {
       return isVerifiedUser() && request.auth.uid == userId;
     }
 
+    function isAdmin() {
+      return isVerifiedUser()
+        && request.auth.token.email is string
+        && request.auth.token.email.lower() == 'yuzhohg@gmail.com';
+    }
+
     function isValidSubtitleStyle(style) {
       return style is map
         && style.keys().hasAll([
@@ -224,7 +230,6 @@ service cloud.firestore {
         ])
         && isValidId(data.id)
         && isValidId(data.ownerId)
-        && data.ownerId == request.auth.uid
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
         && data.sourceType in ['upload', 'youtube']
         && (!('youtubeId' in data) || (data.youtubeId is string && data.youtubeId.size() <= 32))
@@ -272,6 +277,121 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidUserSession(data) {
+      return data.keys().hasAll([
+          'uid',
+          'email',
+          'displayName',
+          'status',
+          'currentTab',
+          'currentActivity',
+          'hasActiveError',
+          'locationPermission',
+          'loginCount',
+          'lastLoginAt',
+          'lastSeenAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'email',
+          'displayName',
+          'photoUrl',
+          'status',
+          'currentTab',
+          'currentActivity',
+          'activeProjectId',
+          'activeProjectTitle',
+          'hasActiveError',
+          'lastErrorSummary',
+          'locationPermission',
+          'locationLabel',
+          'latitude',
+          'longitude',
+          'timezone',
+          'deviceInfo',
+          'loginCount',
+          'lastLoginAt',
+          'lastSeenAt',
+          'lastLogoutAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && data.displayName is string && data.displayName.size() <= 120
+        && (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 500))
+        && data.status in ['online', 'offline']
+        && data.currentTab in ['home', 'upload', 'subtitles', 'glossary', 'projects', 'settings', 'admin']
+        && data.currentActivity is string && data.currentActivity.size() <= 160
+        && (!('activeProjectId' in data) || (data.activeProjectId is string && data.activeProjectId.size() <= 64))
+        && (!('activeProjectTitle' in data) || (data.activeProjectTitle is string && data.activeProjectTitle.size() <= 200))
+        && data.hasActiveError is bool
+        && (!('lastErrorSummary' in data) || (data.lastErrorSummary is string && data.lastErrorSummary.size() <= 400))
+        && data.locationPermission in ['prompt', 'granted', 'denied', 'unavailable']
+        && (!('locationLabel' in data) || (data.locationLabel is string && data.locationLabel.size() <= 200))
+        && (!('latitude' in data) || (data.latitude is number && data.latitude >= -90 && data.latitude <= 90))
+        && (!('longitude' in data) || (data.longitude is number && data.longitude >= -180 && data.longitude <= 180))
+        && (!('timezone' in data) || (data.timezone is string && data.timezone.size() <= 80))
+        && (!('deviceInfo' in data) || (data.deviceInfo is string && data.deviceInfo.size() <= 120))
+        && data.loginCount is number && data.loginCount >= 1 && data.loginCount <= 1000000
+        && data.lastLoginAt is timestamp
+        && data.lastSeenAt is timestamp
+        && (!('lastLogoutAt' in data) || data.lastLogoutAt is timestamp)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStudioAlert(data) {
+      return data.keys().hasAll([
+          'id',
+          'uid',
+          'email',
+          'displayName',
+          'type',
+          'message',
+          'resolved',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'uid',
+          'email',
+          'displayName',
+          'photoUrl',
+          'type',
+          'message',
+          'locationLabel',
+          'projectId',
+          'projectTitle',
+          'resolved',
+          'resolvedNote',
+          'resolvedBy',
+          'resolvedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.id)
+        && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && data.displayName is string && data.displayName.size() <= 120
+        && (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 500))
+        && data.type in ['login', 'logout', 'error', 'location']
+        && data.message is string && data.message.size() >= 1 && data.message.size() <= 500
+        && (!('locationLabel' in data) || (data.locationLabel is string && data.locationLabel.size() <= 200))
+        && (!('projectId' in data) || (data.projectId is string && data.projectId.size() <= 64))
+        && (!('projectTitle' in data) || (data.projectTitle is string && data.projectTitle.size() <= 200))
+        && data.resolved is bool
+        && (!('resolvedNote' in data) || (data.resolvedNote is string && data.resolvedNote.size() <= 300))
+        && (!('resolvedBy' in data) || (data.resolvedBy is string && data.resolvedBy.size() <= 200))
+        && (!('resolvedAt' in data) || data.resolvedAt is timestamp)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     function isUserDocOwner(userId) {
       return exists(/databases/$(database)/documents/users/$(userId))
         && get(/databases/$(database)/documents/users/$(userId)).data.uid == request.auth.uid;
@@ -283,8 +403,8 @@ service cloud.firestore {
     }
 
     match /users/{userId} {
-      allow get: if isValidId(userId) && isOwner(userId);
-      allow list: if false;
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
       allow create: if isValidId(userId)
         && isOwner(userId)
         && isValidUserProfile(incoming())
@@ -344,8 +464,8 @@ service cloud.firestore {
     }
 
     match /projects/{projectId} {
-      allow get: if isValidId(projectId) && isVerifiedUser() && existing().ownerId == request.auth.uid;
-      allow list: if isVerifiedUser() && resource.data.ownerId == request.auth.uid;
+      allow get: if isValidId(projectId) && (isAdmin() || (isVerifiedUser() && (resource == null || existing().ownerId == request.auth.uid)));
+      allow list: if isAdmin() || (isVerifiedUser() && resource.data.ownerId == request.auth.uid);
       allow create: if isValidId(projectId)
         && isVerifiedUser()
         && isValidProject(incoming())
@@ -355,7 +475,8 @@ service cloud.firestore {
         && incoming().updatedAt == request.time;
       allow update: if isValidId(projectId)
         && isVerifiedUser()
-        && existing().ownerId == request.auth.uid
+        && resource != null
+        && (isAdmin() || existing().ownerId == request.auth.uid)
         && isValidProject(incoming())
         && incoming().id == existing().id
         && incoming().ownerId == existing().ownerId
@@ -389,12 +510,22 @@ service cloud.firestore {
             'segmentCount',
             'updatedAt'
           ])
+          || (
+            isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status',
+              'processing',
+              'errorMessage',
+              'segmentCount',
+              'updatedAt'
+            ])
+          )
         );
-      allow delete: if isValidId(projectId) && isVerifiedUser() && existing().ownerId == request.auth.uid;
+      allow delete: if isValidId(projectId) && isVerifiedUser() && resource != null && existing().ownerId == request.auth.uid;
 
       match /cueChunks/{chunkId} {
-        allow get: if isValidId(projectId) && isValidId(chunkId) && isVerifiedUser() && isProjectDocOwner(projectId);
-        allow list: if isValidId(projectId) && isVerifiedUser() && resource.data.ownerId == request.auth.uid;
+        allow get: if isValidId(projectId) && isValidId(chunkId) && (isAdmin() || (isVerifiedUser() && isProjectDocOwner(projectId)));
+        allow list: if isValidId(projectId) && (isAdmin() || (isVerifiedUser() && resource.data.ownerId == request.auth.uid));
         allow create: if isValidId(projectId)
           && isValidId(chunkId)
           && isVerifiedUser()
@@ -407,6 +538,7 @@ service cloud.firestore {
         allow update: if isValidId(projectId)
           && isValidId(chunkId)
           && isVerifiedUser()
+          && resource != null
           && existing().ownerId == request.auth.uid
           && isValidCueChunk(incoming())
           && incoming().projectId == existing().projectId
@@ -417,6 +549,76 @@ service cloud.firestore {
           && isProjectDocOwner(projectId);
         allow delete: if isValidId(projectId) && isValidId(chunkId) && isVerifiedUser() && isProjectDocOwner(projectId);
       }
+    }
+
+    match /userSessions/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserSession(incoming())
+        && incoming().uid == userId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserSession(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName',
+          'email',
+          'photoUrl',
+          'status',
+          'currentTab',
+          'currentActivity',
+          'activeProjectId',
+          'activeProjectTitle',
+          'hasActiveError',
+          'lastErrorSummary',
+          'locationPermission',
+          'locationLabel',
+          'latitude',
+          'longitude',
+          'timezone',
+          'deviceInfo',
+          'loginCount',
+          'lastLoginAt',
+          'lastSeenAt',
+          'lastLogoutAt',
+          'updatedAt'
+        ]);
+      allow delete: if isValidId(userId) && (isOwner(userId) || isAdmin());
+    }
+
+    match /studioAlerts/{alertId} {
+      allow get: if isValidId(alertId) && (isAdmin() || (isVerifiedUser() && resource != null && existing().uid == request.auth.uid));
+      allow list: if isAdmin() || (isVerifiedUser() && resource.data.uid == request.auth.uid);
+      allow create: if isValidId(alertId)
+        && isVerifiedUser()
+        && isValidStudioAlert(incoming())
+        && incoming().id == alertId
+        && incoming().uid == request.auth.uid
+        && incoming().resolved == false
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(alertId)
+        && isAdmin()
+        && resource != null
+        && isValidStudioAlert(incoming())
+        && incoming().id == existing().id
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'resolved',
+          'resolvedNote',
+          'resolvedBy',
+          'resolvedAt',
+          'updatedAt'
+        ]);
+      allow delete: if isValidId(alertId) && isAdmin();
     }
   }
 }

@@ -20,3 +20,6 @@
 10. **Client timestamp forgery** (`create` with client-chosen `createdAt != request.time`) -> `PERMISSION_DENIED`
 11. **Oversized ID poisoning** (`projectId` > 128 chars or invalid characters like `../etc`) -> `PERMISSION_DENIED`
 12. **Unbounded array / Denial-of-Wallet attack** (`cueChunks` with `cues.length > 150` or `title.length > 200`) -> `PERMISSION_DENIED`
+13. **Non-admin listing userSessions or resolving alerts** (`User B` calls `list /userSessions` or `update /studioAlerts/{id}`) -> `PERMISSION_DENIED`
+14. **Admin escalation spoof** (`User B` spoofing unverified email or non-admin email trying to read `/users/{UserA}`) -> `PERMISSION_DENIED`
+

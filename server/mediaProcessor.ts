@@ -11,7 +11,16 @@ import type {
 } from '../src/types.ts';
 
 const execFileAsync = promisify(execFile);
-const LARGE_EXEC_OPTS = { maxBuffer: 50 * 1024 * 1024 };
+const LARGE_EXEC_OPTS = { maxBuffer: 50 * 1024 * 1024, timeout: 15 * 60 * 1000 };
+const SHORT_EXEC_OPTS = { maxBuffer: 10 * 1024 * 1024, timeout: 90 * 1000 };
+
+// Serialize heavy libx264 video renders so concurrent exports never spike CPU/RAM and crash the server
+let videoExportChain: Promise<unknown> = Promise.resolve();
+function runWithVideoExportSlot<T>(task: () => Promise<T>): Promise<T> {
+  const run = videoExportChain.catch(() => {}).then(task);
+  videoExportChain = run.catch(() => {});
+  return run;
+}
 
 export interface MediaMetadata {
   durationSec: number;
@@ -35,7 +44,7 @@ export async function probeMedia(filePath: string): Promise<MediaMetadata> {
       '-show_streams',
       filePath,
     ],
-    LARGE_EXEC_OPTS
+    SHORT_EXEC_OPTS
   );
 
   const parsed = JSON.parse(stdout) as {
@@ -83,15 +92,19 @@ export async function probeMedia(filePath: string): Promise<MediaMetadata> {
 }
 
 export async function probeAudioDuration(filePath: string): Promise<number> {
-  const { stdout } = await execFileAsync('ffprobe', [
-    '-v',
-    'error',
-    '-show_entries',
-    'format=duration',
-    '-of',
-    'default=noprint_wrappers=1:nokey=1',
-    filePath,
-  ]);
+  const { stdout } = await execFileAsync(
+    'ffprobe',
+    [
+      '-v',
+      'error',
+      '-show_entries',
+      'format=duration',
+      '-of',
+      'default=noprint_wrappers=1:nokey=1',
+      filePath,
+    ],
+    SHORT_EXEC_OPTS
+  );
   const val = Number(stdout.trim());
   return Number.isFinite(val) ? val : 0;
 }
@@ -125,6 +138,8 @@ export async function extractAudioForAnalysis(
     'ffmpeg',
     [
       '-y',
+      '-threads',
+      '2',
       '-i',
       videoPath,
       '-vn',
@@ -958,57 +973,60 @@ export async function renderVideoExport(opts: {
     ? Math.max(showOriginal ? 118 : 96, Math.round((effectiveH * (showOriginal ? 0.21 : 0.16)) / 2) * 2)
     : 0;
 
-  const assPath = path.join(workDir, `export_${Date.now()}.ass`);
-  if (needsBurnSubs) {
-    fs.writeFileSync(
-      assPath,
-      generateAssContent(segments, subtitleStyle, effectiveW, effectiveH, belowBandH),
-      'utf-8'
-    );
-  }
+  return runWithVideoExportSlot(async () => {
+    const assPath = path.join(workDir, `export_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.ass`);
+    try {
+      if (needsBurnSubs) {
+        fs.writeFileSync(
+          assPath,
+          generateAssContent(segments, subtitleStyle, effectiveW, effectiveH, belowBandH),
+          'utf-8'
+        );
+      }
 
-  const args: string[] = ['-y', '-i', videoPath];
-  const useDubFile = Boolean(needsDubAudio && mixedDubAudioPath && fs.existsSync(mixedDubAudioPath));
+      const args: string[] = ['-y', '-threads', '2', '-i', videoPath];
+      const useDubFile = Boolean(needsDubAudio && mixedDubAudioPath && fs.existsSync(mixedDubAudioPath));
 
-  if (useDubFile && mixedDubAudioPath) {
-    args.push('-i', mixedDubAudioPath);
-  }
+      if (useDubFile && mixedDubAudioPath) {
+        args.push('-i', mixedDubAudioPath);
+      }
 
-  const vfChain: string[] = [];
-  if (needsScale) {
-    vfChain.push(`scale=-2:${targetH}`);
-  }
-  if (useBelowBand && belowBandH > 0) {
-    vfChain.push(`pad=${effectiveW}:${effectiveH + belowBandH}:0:0:color=#090A0F`);
-  }
-  if (needsBurnSubs) {
-    const escapedAss = assPath.replace(/\\/g, '/').replace(/:/g, '\\:');
-    vfChain.push(`ass=${escapedAss}`);
-  }
+      const vfChain: string[] = [];
+      if (needsScale) {
+        vfChain.push(`scale=-2:${targetH}`);
+      }
+      if (useBelowBand && belowBandH > 0) {
+        vfChain.push(`pad=${effectiveW}:${effectiveH + belowBandH}:0:0:color=#090A0F`);
+      }
+      if (needsBurnSubs) {
+        const escapedAss = assPath.replace(/\\/g, '/').replace(/:/g, '\\:');
+        vfChain.push(`ass=${escapedAss}`);
+      }
 
-  if (vfChain.length > 0) {
-    const preset = durationSec >= 1800 ? 'ultrafast' : 'veryfast';
-    args.push('-vf', vfChain.join(','));
-    args.push('-c:v', 'libx264', '-preset', preset, '-crf', '19', '-pix_fmt', 'yuv420p');
-  } else {
-    args.push('-c:v', 'copy');
-  }
+      if (vfChain.length > 0) {
+        const preset = durationSec >= 600 ? 'ultrafast' : 'veryfast';
+        args.push('-vf', vfChain.join(','));
+        args.push('-c:v', 'libx264', '-preset', preset, '-crf', '21', '-pix_fmt', 'yuv420p');
+      } else {
+        args.push('-c:v', 'copy');
+      }
 
-  if (useDubFile) {
-    args.push('-map', '0:v:0', '-map', '1:a:0', '-c:a', 'aac', '-b:a', '192k', '-shortest');
-  } else if (hasAudioStream) {
-    args.push('-map', '0:v:0', '-map', '0:a:0', '-c:a', 'aac', '-b:a', '192k');
-  } else {
-    args.push('-map', '0:v:0', '-an');
-  }
+      if (useDubFile) {
+        args.push('-map', '0:v:0', '-map', '1:a:0', '-c:a', 'aac', '-b:a', '160k', '-shortest');
+      } else if (hasAudioStream) {
+        args.push('-map', '0:v:0', '-map', '0:a:0', '-c:a', 'aac', '-b:a', '160k');
+      } else {
+        args.push('-map', '0:v:0', '-an');
+      }
 
-  args.push('-movflags', '+faststart', outFilePath);
+      args.push('-movflags', '+faststart', outFilePath);
 
-  await execFileAsync('ffmpeg', args, LARGE_EXEC_OPTS);
-
-  if (fs.existsSync(assPath)) {
-    fs.rmSync(assPath, { force: true });
-  }
-
-  return fs.statSync(outFilePath).size;
+      await execFileAsync('ffmpeg', args, LARGE_EXEC_OPTS);
+      return fs.statSync(outFilePath).size;
+    } finally {
+      if (fs.existsSync(assPath)) {
+        fs.rmSync(assPath, { force: true });
+      }
+    }
+  });
 }

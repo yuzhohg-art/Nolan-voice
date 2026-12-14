@@ -1,15 +1,19 @@
 import type {
+  AdminOverviewResponse,
   AppSettings,
   ExportArtifact,
   ExportMode,
   ExportQuality,
   GlossaryCategory,
   GlossaryEntry,
+  LocationPermissionState,
   ProcessingMode,
   SomaliDialect,
   SomaliVoiceId,
+  StudioTab,
   StudioUserProfile,
   SubtitlePolishMode,
+  UserPresenceRecord,
   VideoProject,
   VoiceOptionInfo,
   VoiceProviderId,
@@ -155,17 +159,36 @@ export function formatBytes(bytes: number): string {
 }
 
 async function parseJson<T>(res: Response): Promise<T> {
-  const data = (await res.json().catch(() => ({}))) as T & { error?: string };
-  if (!res.ok) {
-    throw new Error(data.error || `Request failed (${res.status})`);
+  const rawText = await res.text().catch(() => '');
+  let parsed: (T & { error?: string }) | null = null;
+  if (rawText.trim()) {
+    try {
+      parsed = JSON.parse(rawText) as T & { error?: string };
+    } catch {
+      parsed = null;
+    }
   }
-  return data;
+  if (!res.ok) {
+    throw new Error(parsed?.error || `Request failed (${res.status})`);
+  }
+  if (!parsed || typeof parsed !== 'object') {
+    throw new Error('Unexpected response from studio server. Please retry.');
+  }
+  return parsed;
+}
+
+function assertProject(project: VideoProject | undefined, label: string): VideoProject {
+  if (!project || typeof project.id !== 'string') {
+    throw new Error(`Invalid project response (${label}).`);
+  }
+  return project;
 }
 
 export async function fetchProjects(): Promise<VideoProject[]> {
   const res = await authFetch('/api/projects');
-  const data = await parseJson<{ projects: VideoProject[] }>(res);
-  return data.projects;
+  const data = await parseJson<{ projects?: VideoProject[] }>(res);
+  if (!Array.isArray(data.projects)) return [];
+  return data.projects.filter((p): p is VideoProject => Boolean(p && typeof p.id === 'string'));
 }
 
 export async function restoreProjectToServer(project: VideoProject): Promise<VideoProject> {
@@ -174,14 +197,14 @@ export async function restoreProjectToServer(project: VideoProject): Promise<Vid
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ project }),
   });
-  const data = await parseJson<{ project: VideoProject }>(res);
-  return data.project;
+  const data = await parseJson<{ project?: VideoProject }>(res);
+  return assertProject(data.project, 'restore');
 }
 
 export async function fetchProject(id: string): Promise<VideoProject> {
   const res = await authFetch(`/api/projects/${encodeURIComponent(id)}`);
-  const data = await parseJson<{ project: VideoProject }>(res);
-  return data.project;
+  const data = await parseJson<{ project?: VideoProject }>(res);
+  return assertProject(data.project, 'fetch');
 }
 
 export async function deleteProject(id: string): Promise<void> {
@@ -198,6 +221,92 @@ export async function clearAllProjects(): Promise<void> {
   await parseJson<{ ok: boolean }>(res);
 }
 
+const DIRECT_UPLOAD_MAX_BYTES = 18 * 1024 * 1024; // 18 MB (safely below Cloud Run 32 MB ingress limit)
+const CHUNK_UPLOAD_SIZE = 6 * 1024 * 1024; // 6 MB per chunk
+
+async function uploadVideoChunked(opts: {
+  file: File;
+  title: string;
+  dialect: SomaliDialect;
+  voiceId?: SomaliVoiceId;
+  voiceProvider?: VoiceProviderId;
+  processingMode?: ProcessingMode;
+  onProgress: (pct: number) => void;
+}): Promise<VideoProject> {
+  const totalChunks = Math.max(1, Math.ceil(opts.file.size / CHUNK_UPLOAD_SIZE));
+
+  const initRes = await authFetch('/api/projects/upload/init', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      filename: opts.file.name,
+      mimeType: opts.file.type || 'video/mp4',
+      fileSize: opts.file.size,
+      totalChunks,
+      title: opts.title,
+      dialect: opts.dialect,
+      voiceId: opts.voiceId,
+      voiceProvider: opts.voiceProvider,
+      processingMode: opts.processingMode ?? 'subtitles-only',
+    }),
+  });
+  const initData = await parseJson<{ uploadId?: string }>(initRes);
+  if (!initData.uploadId) {
+    throw new Error('Could not initialize video upload session.');
+  }
+  const uploadId = initData.uploadId;
+
+  try {
+    let uploadedBytes = 0;
+    for (let idx = 0; idx < totalChunks; idx++) {
+      const start = idx * CHUNK_UPLOAD_SIZE;
+      const end = Math.min(opts.file.size, start + CHUNK_UPLOAD_SIZE);
+      const blob = opts.file.slice(start, end);
+
+      let lastErr: unknown;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          const chunkRes = await authFetch(
+            `/api/projects/upload/chunk/${encodeURIComponent(uploadId)}/${idx}`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/octet-stream' },
+              body: blob,
+            }
+          );
+          await parseJson<{ ok: boolean }>(chunkRes);
+          lastErr = null;
+          break;
+        } catch (err) {
+          lastErr = err;
+          if (attempt < 2) {
+            await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
+          }
+        }
+      }
+      if (lastErr) {
+        throw lastErr instanceof Error ? lastErr : new Error('Failed to upload video chunk.');
+      }
+
+      uploadedBytes += end - start;
+      opts.onProgress(Math.min(98, Math.round((uploadedBytes / Math.max(1, opts.file.size)) * 98)));
+    }
+
+    const completeRes = await authFetch(
+      `/api/projects/upload/complete/${encodeURIComponent(uploadId)}`,
+      { method: 'POST' }
+    );
+    const completeData = await parseJson<{ project?: VideoProject }>(completeRes);
+    opts.onProgress(100);
+    return assertProject(completeData.project, 'upload-complete');
+  } catch (err) {
+    void authFetch(`/api/projects/upload/${encodeURIComponent(uploadId)}`, {
+      method: 'DELETE',
+    }).catch(() => {});
+    throw err;
+  }
+}
+
 export function uploadVideoWithProgress(opts: {
   file: File;
   title: string;
@@ -207,6 +316,10 @@ export function uploadVideoWithProgress(opts: {
   processingMode?: ProcessingMode;
   onProgress: (pct: number) => void;
 }): Promise<VideoProject> {
+  if (opts.file.size > DIRECT_UPLOAD_MAX_BYTES) {
+    return uploadVideoChunked(opts);
+  }
+
   return (async () => {
     const token = authTokenProvider ? await authTokenProvider() : null;
     return await new Promise<VideoProject>((resolve, reject) => {
@@ -237,7 +350,7 @@ export function uploadVideoWithProgress(opts: {
             error?: string;
           };
           if (xhr.status >= 200 && xhr.status < 300 && parsed.project) {
-            resolve(parsed.project);
+            resolve(assertProject(parsed.project, 'upload'));
           } else {
             reject(new Error(parsed.error || `Upload failed (${xhr.status})`));
           }
@@ -268,8 +381,8 @@ export async function importYouTubeProject(opts: {
       processingMode: opts.processingMode ?? 'subtitles-only',
     }),
   });
-  const data = await parseJson<{ project: VideoProject }>(res);
-  return data.project;
+  const data = await parseJson<{ project?: VideoProject }>(res);
+  return assertProject(data.project, 'youtube');
 }
 
 export async function startProjectProcessing(
@@ -289,8 +402,8 @@ export async function startProjectProcessing(
       processingMode: config?.processingMode ?? 'subtitles-only',
     }),
   });
-  const data = await parseJson<{ project: VideoProject }>(res);
-  return data.project;
+  const data = await parseJson<{ project?: VideoProject }>(res);
+  return assertProject(data.project, 'process');
 }
 
 export async function repairProject(projectId: string): Promise<{
@@ -300,10 +413,11 @@ export async function repairProject(projectId: string): Promise<{
   const res = await authFetch(`/api/projects/${encodeURIComponent(projectId)}/repair`, {
     method: 'POST',
   });
-  return parseJson<{
-    project: VideoProject;
+  const data = await parseJson<{
+    project?: VideoProject;
     action: 'already-running' | 'reprocessed' | 'repaired-audio';
   }>(res);
+  return { ...data, project: assertProject(data.project, 'repair') };
 }
 
 export async function repairStudioSystem(): Promise<{
@@ -315,12 +429,18 @@ export async function repairStudioSystem(): Promise<{
   const res = await authFetch('/api/system/repair', {
     method: 'POST',
   });
-  return parseJson<{
+  const data = await parseJson<{
     ok: boolean;
     repairedCount: number;
     cleanedArtifacts: number;
-    projects: VideoProject[];
+    projects?: VideoProject[];
   }>(res);
+  return {
+    ...data,
+    projects: Array.isArray(data.projects)
+      ? data.projects.filter((p): p is VideoProject => Boolean(p && typeof p.id === 'string'))
+      : [],
+  };
 }
 
 export async function patchProject(
@@ -332,8 +452,8 @@ export async function patchProject(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(patch),
   });
-  const data = await parseJson<{ project: VideoProject }>(res);
-  return data.project;
+  const data = await parseJson<{ project?: VideoProject }>(res);
+  return assertProject(data.project, 'patch');
 }
 
 export async function retranslateProject(
@@ -345,8 +465,8 @@ export async function retranslateProject(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ dialect }),
   });
-  const data = await parseJson<{ project: VideoProject }>(res);
-  return data.project;
+  const data = await parseJson<{ project?: VideoProject }>(res);
+  return assertProject(data.project, 'retranslate');
 }
 
 export async function autoSyncSubtitles(
@@ -358,7 +478,10 @@ export async function autoSyncSubtitles(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ splitLong }),
   });
-  return parseJson<{ project: VideoProject; fixedCount: number; splitCount: number }>(res);
+  const data = await parseJson<{ project?: VideoProject; fixedCount: number; splitCount: number }>(
+    res
+  );
+  return { ...data, project: assertProject(data.project, 'auto-sync') };
 }
 
 export async function aiPolishSubtitles(
@@ -371,9 +494,12 @@ export async function aiPolishSubtitles(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ mode, segmentIds }),
   });
-  return parseJson<{ project: VideoProject; updatedCount: number; mode: SubtitlePolishMode }>(
-    res
-  );
+  const data = await parseJson<{
+    project?: VideoProject;
+    updatedCount: number;
+    mode: SubtitlePolishMode;
+  }>(res);
+  return { ...data, project: assertProject(data.project, 'ai-polish') };
 }
 
 export async function refineSubtitleSegment(
@@ -389,7 +515,11 @@ export async function refineSubtitleSegment(
       body: JSON.stringify(opts ?? {}),
     }
   );
-  return parseJson<{ project: VideoProject; segment: VideoProject['segments'][number] }>(res);
+  const data = await parseJson<{
+    project?: VideoProject;
+    segment: VideoProject['segments'][number];
+  }>(res);
+  return { ...data, project: assertProject(data.project, 'refine') };
 }
 
 export async function regenerateSegmentDub(
@@ -405,8 +535,8 @@ export async function regenerateSegmentDub(
       body: JSON.stringify(payload ?? {}),
     }
   );
-  const data = await parseJson<{ project: VideoProject }>(res);
-  return data.project;
+  const data = await parseJson<{ project?: VideoProject }>(res);
+  return assertProject(data.project, 'regenerate');
 }
 
 export async function redubProject(
@@ -418,8 +548,8 @@ export async function redubProject(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ speakerId }),
   });
-  const data = await parseJson<{ project: VideoProject }>(res);
-  return data.project;
+  const data = await parseJson<{ project?: VideoProject }>(res);
+  return assertProject(data.project, 'redub');
 }
 
 export async function remixProjectAudio(
@@ -431,8 +561,8 @@ export async function remixProjectAudio(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ audioMix }),
   });
-  const data = await parseJson<{ project: VideoProject }>(res);
-  return data.project;
+  const data = await parseJson<{ project?: VideoProject }>(res);
+  return assertProject(data.project, 'remix');
 }
 
 export async function exportProjectMedia(
@@ -445,7 +575,8 @@ export async function exportProjectMedia(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ mode, quality }),
   });
-  return parseJson<{ artifact: ExportArtifact; project: VideoProject }>(res);
+  const data = await parseJson<{ artifact: ExportArtifact; project?: VideoProject }>(res);
+  return { ...data, project: assertProject(data.project, 'export') };
 }
 
 export async function fetchVoices(): Promise<{
@@ -540,9 +671,97 @@ export async function applyGlossaryToProject(
       body: JSON.stringify({ mode }),
     }
   );
-  return parseJson<{
-    project: VideoProject;
+  const data = await parseJson<{
+    project?: VideoProject;
     updatedCount: number;
     mode: 'ai' | 'instant';
   }>(res);
+  return { ...data, project: assertProject(data.project, 'apply-glossary') };
 }
+
+export async function resolveGeoCoordinates(
+  latitude: number,
+  longitude: number
+): Promise<{ label: string; city?: string; country?: string }> {
+  const res = await authFetch('/api/location/resolve', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ latitude, longitude }),
+  });
+  return parseJson<{ label: string; city?: string; country?: string }>(res);
+}
+
+export async function sendPresenceHeartbeat(payload: {
+  status?: 'online' | 'offline';
+  currentTab: StudioTab;
+  currentActivity: string;
+  activeProjectId?: string;
+  activeProjectTitle?: string;
+  hasActiveError?: boolean;
+  lastErrorSummary?: string;
+  locationPermission?: LocationPermissionState;
+  locationLabel?: string;
+  latitude?: number;
+  longitude?: number;
+  timezone?: string;
+  deviceInfo?: string;
+}): Promise<UserPresenceRecord> {
+  const res = await authFetch('/api/presence/heartbeat', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await parseJson<{ session: UserPresenceRecord }>(res);
+  return data.session;
+}
+
+export async function sendPresenceOffline(): Promise<void> {
+  const headers = new Headers({ 'Content-Type': 'application/json' });
+  if (authTokenProvider) {
+    const token = await authTokenProvider();
+    if (token) headers.set('Authorization', `Bearer ${token}`);
+  }
+  await fetch('/api/presence/offline', {
+    method: 'POST',
+    headers,
+    body: '{}',
+    keepalive: true,
+  }).catch(() => {});
+}
+
+export async function fetchAdminOverview(): Promise<AdminOverviewResponse> {
+  const res = await authFetch('/api/admin/overview');
+  return parseJson<AdminOverviewResponse>(res);
+}
+
+export async function adminRepairProject(projectId: string): Promise<{
+  project: VideoProject;
+  action: 'already-running' | 'reprocessed' | 'repaired-audio';
+}> {
+  const res = await authFetch(`/api/admin/projects/${encodeURIComponent(projectId)}/repair`, {
+    method: 'POST',
+  });
+  const data = await parseJson<{
+    project?: VideoProject;
+    action: 'already-running' | 'reprocessed' | 'repaired-audio';
+  }>(res);
+  return { ...data, project: assertProject(data.project, 'admin-repair') };
+}
+
+export async function adminRepairUser(uid: string): Promise<{
+  ok: boolean;
+  repairedCount: number;
+  cleanedArtifacts: number;
+  projects: VideoProject[];
+}> {
+  const res = await authFetch(`/api/admin/users/${encodeURIComponent(uid)}/repair`, {
+    method: 'POST',
+  });
+  return parseJson<{
+    ok: boolean;
+    repairedCount: number;
+    cleanedArtifacts: number;
+    projects: VideoProject[];
+  }>(res);
+}
+

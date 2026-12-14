@@ -103,11 +103,73 @@ export interface ExportArtifact {
 export type ProcessingMode = 'subtitles-and-dub' | 'subtitles-only';
 export type ProjectSourceType = 'upload' | 'youtube';
 
+export type LocationPermissionState = 'prompt' | 'granted' | 'denied' | 'unavailable';
+
+export type StudioTab =
+  | 'home'
+  | 'upload'
+  | 'subtitles'
+  | 'glossary'
+  | 'projects'
+  | 'settings'
+  | 'admin';
+
 export interface StudioUserProfile {
   uid: string;
   email: string;
   displayName: string;
   photoURL?: string;
+  isAdmin?: boolean;
+}
+
+export interface UserPresenceRecord {
+  uid: string;
+  email: string;
+  displayName: string;
+  photoUrl?: string;
+  status: 'online' | 'offline';
+  currentTab: StudioTab;
+  currentActivity: string;
+  activeProjectId?: string;
+  activeProjectTitle?: string;
+  hasActiveError: boolean;
+  lastErrorSummary?: string;
+  locationPermission: LocationPermissionState;
+  locationLabel?: string;
+  latitude?: number;
+  longitude?: number;
+  timezone?: string;
+  deviceInfo?: string;
+  loginCount: number;
+  lastLoginAt: string;
+  lastSeenAt: string;
+  lastLogoutAt?: string;
+}
+
+export type StudioAlertType = 'login' | 'logout' | 'error' | 'location';
+
+export interface StudioAlertRecord {
+  id: string;
+  uid: string;
+  email: string;
+  displayName: string;
+  photoUrl?: string;
+  type: StudioAlertType;
+  message: string;
+  locationLabel?: string;
+  projectId?: string;
+  projectTitle?: string;
+  resolved: boolean;
+  resolvedNote?: string;
+  resolvedBy?: string;
+  resolvedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AdminOverviewResponse {
+  serverSessions: UserPresenceRecord[];
+  projects: VideoProject[];
 }
 
 export interface VideoProject {

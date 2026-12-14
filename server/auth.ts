@@ -5,12 +5,19 @@ import type express from 'express';
 import { getApp, getApps, initializeApp, type App } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 
+export const ADMIN_EMAIL = 'yuzhohg@gmail.com';
+
+export function isAdminEmail(email?: string | null): boolean {
+  return Boolean(email && email.trim().toLowerCase() === ADMIN_EMAIL);
+}
+
 export interface AuthenticatedUser {
   uid: string;
   email: string;
   name: string;
   picture?: string;
   emailVerified: boolean;
+  isAdmin: boolean;
 }
 
 declare global {
@@ -111,12 +118,14 @@ export async function verifyFirebaseIdToken(idToken: string): Promise<Authentica
   if (decoded.email_verified !== true) {
     throw new Error('Verified email account required.');
   }
+  const email = typeof decoded.email === 'string' ? decoded.email : '';
   return {
     uid: decoded.uid,
-    email: typeof decoded.email === 'string' ? decoded.email : '',
-    name: typeof decoded.name === 'string' ? decoded.name : decoded.email || 'Studio User',
+    email,
+    name: typeof decoded.name === 'string' ? decoded.name : email || 'Studio User',
     picture: typeof decoded.picture === 'string' ? decoded.picture : undefined,
     emailVerified: true,
+    isAdmin: isAdminEmail(email),
   };
 }
 
@@ -144,6 +153,18 @@ export async function requireAuth(
     const msg = err instanceof Error ? err.message : 'Invalid or expired session.';
     res.status(401).json({ error: msg });
   }
+}
+
+export function requireAdmin(
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction
+): void {
+  if (!req.authUser || !req.authUser.emailVerified || !req.authUser.isAdmin) {
+    res.status(403).json({ error: 'Admin privileges required.' });
+    return;
+  }
+  next();
 }
 
 export async function resolveMediaRequestUid(req: express.Request): Promise<string | null> {

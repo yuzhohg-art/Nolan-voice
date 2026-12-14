@@ -12,10 +12,12 @@ import type {
   ExportQuality,
   GlossaryCategory,
   GlossaryEntry,
+  LocationPermissionState,
   ProcessingMode,
   SomaliDialect,
   SomaliVoiceId,
   SpeakerProfile,
+  StudioTab,
   SubtitlePolishMode,
   VideoProject,
   VoiceProviderId,
@@ -29,11 +31,13 @@ import {
 } from './server/gemini.ts';
 import {
   createMediaToken,
+  requireAdmin,
   requireAuth,
   resolveMediaRequestUid,
 } from './server/auth.ts';
 import {
   enqueueProjectJob,
+  getActiveJobProjectIds,
   recoverOrphanedJobsOnStartup,
   repairSingleProject,
   repairUserStudio,
@@ -55,20 +59,28 @@ import {
   DEFAULT_SUBTITLE_STYLE,
   deleteProjectForUser,
   ensureDirectories,
+  ensureDiskCapacity,
+  getAllProjects,
+  getAllServerPresences,
   getGlossary,
   getProjectById,
   getProjectForUser,
   getProjectsForUser,
   getSettings,
   isUploadOwnedByUser,
+  markUserOffline,
   OUTPUTS_DIR,
+  pruneOldProjectVideoExports,
   resolveSafePath,
+  runServerStorageCleanup,
   saveGlossary,
   saveProject,
   saveSettings,
   UPLOADS_DIR,
   updateProject,
+  upsertUserPresence,
   validateProjectId,
+  validateUserId,
   WORK_DIR,
 } from './server/store.ts';
 import {
@@ -78,10 +90,29 @@ import {
   VOICE_OPTIONS,
 } from './server/voiceEngine.ts';
 
+process.on('unhandledRejection', (reason) => {
+  console.error('[Server] Unhandled promise rejection:', reason);
+});
+
+process.on('uncaughtException', (err) => {
+  console.error('[Server] Uncaught exception:', err);
+});
+
 ensureDirectories();
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
+
+app.set('trust proxy', 1);
+app.disable('x-powered-by');
+
+// Chrome & Cloud Run compatibility headers (keeps Firebase Auth popups & YouTube embeds working cleanly)
+app.use((_req, res, next) => {
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  next();
+});
 
 app.use(express.json({ limit: '10mb' }));
 
@@ -129,6 +160,7 @@ const upload = multer({
 // Confined & owner-verified media delivery routes with Range request support via res.sendFile
 app.get('/media/uploads/:filename', async (req, res) => {
   try {
+    res.setHeader('Cache-Control', 'private, no-store');
     const uid = await resolveMediaRequestUid(req);
     if (!uid) {
       res.status(401).json({ error: 'Authentication required for media access.' });
@@ -152,6 +184,7 @@ app.get('/media/uploads/:filename', async (req, res) => {
 
 app.get('/media/work/:projectId/*', async (req, res) => {
   try {
+    res.setHeader('Cache-Control', 'private, no-store');
     const uid = await resolveMediaRequestUid(req);
     if (!uid) {
       res.status(401).json({ error: 'Authentication required for media access.' });
@@ -177,6 +210,7 @@ app.get('/media/work/:projectId/*', async (req, res) => {
 
 app.get('/media/outputs/:projectId/:filename', async (req, res) => {
   try {
+    res.setHeader('Cache-Control', 'private, no-store');
     const uid = await resolveMediaRequestUid(req);
     if (!uid) {
       res.status(401).json({ error: 'Authentication required for export download.' });
@@ -222,8 +256,192 @@ app.get('/api/auth/media-token', requireAuth, (req, res) => {
       email: user.email,
       displayName: user.name,
       photoURL: user.picture,
+      isAdmin: user.isAdmin,
     },
   });
+});
+
+// Resolve human-readable city/country from browser geolocation coordinates
+app.post('/api/location/resolve', requireAuth, async (req, res) => {
+  try {
+    const { latitude, longitude } = req.body as {
+      latitude?: unknown;
+      longitude?: unknown;
+    };
+    const lat = Number(latitude);
+    const lon = Number(longitude);
+    if (
+      !Number.isFinite(lat) ||
+      !Number.isFinite(lon) ||
+      lat < -90 ||
+      lat > 90 ||
+      lon < -180 ||
+      lon > 180
+    ) {
+      res.status(400).json({ error: 'Invalid coordinates.' });
+      return;
+    }
+
+    const fallbackLabel = `${lat.toFixed(4)}, ${lon.toFixed(4)}`;
+    try {
+      const geoUrl = `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${lat.toFixed(5)}&lon=${lon.toFixed(5)}&zoom=10`;
+      const response = await fetch(geoUrl, {
+        headers: {
+          'User-Agent': 'NolanVoiceStudio/1.0',
+          Accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(3500),
+      });
+      if (response.ok) {
+        const data = (await response.json()) as {
+          address?: {
+            city?: string;
+            town?: string;
+            village?: string;
+            county?: string;
+            state?: string;
+            country?: string;
+          };
+          display_name?: string;
+        };
+        const addr = data.address;
+        const locality =
+          addr?.city || addr?.town || addr?.village || addr?.county || addr?.state || '';
+        const country = addr?.country || '';
+        const combined = [locality, country].filter(Boolean).join(', ');
+        const label = combined || data.display_name?.slice(0, 120) || fallbackLabel;
+        res.json({ label, city: locality, country });
+        return;
+      }
+    } catch {
+      // Fallback to formatted coordinates when reverse geocoder is unreachable
+    }
+
+    res.json({ label: fallbackLabel, city: '', country: '' });
+  } catch {
+    res.status(400).json({ error: 'Failed to resolve location.' });
+  }
+});
+
+// Live user presence & activity heartbeats
+app.post('/api/presence/heartbeat', requireAuth, (req, res) => {
+  try {
+    const user = req.authUser!;
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const validTabs = new Set<StudioTab>([
+      'home',
+      'upload',
+      'subtitles',
+      'glossary',
+      'projects',
+      'settings',
+      'admin',
+    ]);
+    const rawTab = typeof body.currentTab === 'string' ? (body.currentTab as StudioTab) : 'home';
+    const currentTab: StudioTab = validTabs.has(rawTab) ? rawTab : 'home';
+
+    const validPerms = new Set<LocationPermissionState>([
+      'prompt',
+      'granted',
+      'denied',
+      'unavailable',
+    ]);
+    const rawPerm =
+      typeof body.locationPermission === 'string'
+        ? (body.locationPermission as LocationPermissionState)
+        : undefined;
+    const locationPermission = rawPerm && validPerms.has(rawPerm) ? rawPerm : undefined;
+
+    const lat = typeof body.latitude === 'number' && Number.isFinite(body.latitude) && body.latitude >= -90 && body.latitude <= 90
+      ? body.latitude
+      : undefined;
+    const lon = typeof body.longitude === 'number' && Number.isFinite(body.longitude) && body.longitude >= -180 && body.longitude <= 180
+      ? body.longitude
+      : undefined;
+
+    const session = upsertUserPresence(user.uid, {
+      email: user.email,
+      displayName: user.name,
+      photoUrl: user.picture,
+      status: body.status === 'offline' ? 'offline' : 'online',
+      currentTab,
+      currentActivity:
+        typeof body.currentActivity === 'string'
+          ? body.currentActivity.trim().slice(0, 160)
+          : undefined,
+      activeProjectId:
+        typeof body.activeProjectId === 'string'
+          ? body.activeProjectId.trim().slice(0, 64)
+          : undefined,
+      activeProjectTitle:
+        typeof body.activeProjectTitle === 'string'
+          ? body.activeProjectTitle.trim().slice(0, 200)
+          : undefined,
+      hasActiveError:
+        typeof body.hasActiveError === 'boolean' ? body.hasActiveError : undefined,
+      lastErrorSummary:
+        typeof body.lastErrorSummary === 'string'
+          ? body.lastErrorSummary.trim().slice(0, 400)
+          : undefined,
+      locationPermission,
+      locationLabel:
+        typeof body.locationLabel === 'string'
+          ? body.locationLabel.trim().slice(0, 200)
+          : undefined,
+      latitude: lat,
+      longitude: lon,
+      timezone:
+        typeof body.timezone === 'string' ? body.timezone.trim().slice(0, 80) : undefined,
+      deviceInfo:
+        typeof body.deviceInfo === 'string' ? body.deviceInfo.trim().slice(0, 120) : undefined,
+    });
+
+    res.json({ session });
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Failed to update presence.',
+    });
+  }
+});
+
+app.post('/api/presence/offline', requireAuth, (req, res) => {
+  try {
+    const updated = markUserOffline(req.authUser!.uid);
+    res.json({ ok: true, session: updated });
+  } catch {
+    res.status(400).json({ error: 'Could not mark user offline.' });
+  }
+});
+
+// Strict Admin Monitoring & Cross-User Troubleshooting Routes (yuzhohg@gmail.com only)
+app.get('/api/admin/overview', requireAuth, requireAdmin, (_req, res) => {
+  res.json({
+    serverSessions: getAllServerPresences(),
+    projects: getAllProjects(),
+  });
+});
+
+app.post('/api/admin/projects/:id/repair', requireAuth, requireAdmin, async (req, res) => {
+  try {
+    const result = await repairSingleProject(req.params.id);
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Admin project repair failed.',
+    });
+  }
+});
+
+app.post('/api/admin/users/:uid/repair', requireAuth, requireAdmin, (req, res) => {
+  try {
+    const targetUid = validateUserId(req.params.uid);
+    const result = repairUserStudio(targetUid);
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Admin user repair failed.',
+    });
+  }
 });
 
 // Voice library & real audition synthesis
@@ -529,27 +747,325 @@ app.delete('/api/projects', requireAuth, (req, res) => {
   }
 });
 
-// Upload video & inspect media metadata
+interface ChunkedUploadSession {
+  uploadId: string;
+  uid: string;
+  originalFilename: string;
+  safeExt: string;
+  tempPath: string;
+  totalChunks: number;
+  receivedChunks: number;
+  totalBytes: number;
+  createdAt: number;
+  title?: string;
+  dialect?: SomaliDialect;
+  voiceId?: SomaliVoiceId;
+  voiceProvider?: VoiceProviderId;
+  processingMode?: ProcessingMode;
+}
+
+const chunkedUploadSessions = new Map<string, ChunkedUploadSession>();
+const CHUNK_TMP_DIR = path.resolve(WORK_DIR, '_chunk_uploads');
+const MAX_UPLOAD_BYTES = 10 * 1024 * 1024 * 1024; // 10 GB
+
+function cleanupExpiredChunkSessions(): void {
+  const cutoff = Date.now() - 6 * 3600 * 1000;
+  for (const [id, session] of chunkedUploadSessions.entries()) {
+    if (session.createdAt < cutoff) {
+      if (fs.existsSync(session.tempPath)) {
+        fs.rmSync(session.tempPath, { force: true });
+      }
+      chunkedUploadSessions.delete(id);
+    }
+  }
+}
+
+async function createProjectFromUploadedFile(opts: {
+  uid: string;
+  filePath: string;
+  storedFilename: string;
+  originalFilename: string;
+  fileSize: number;
+  title?: string;
+  dialect?: SomaliDialect;
+  voiceId?: SomaliVoiceId;
+  voiceProvider?: VoiceProviderId;
+  processingMode?: ProcessingMode;
+}): Promise<{ project?: VideoProject; statusCode: number; error?: string }> {
+  const settings = getSettings(opts.uid);
+  const projectId = `nv_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+  const meta = await probeMedia(opts.filePath);
+
+  if (meta.durationSec > MAX_MOVIE_DURATION_SEC) {
+    if (fs.existsSync(opts.filePath)) {
+      fs.rmSync(opts.filePath, { force: true });
+    }
+    const mins = Math.round(meta.durationSec / 60);
+    return {
+      statusCode: 400,
+      error: `This film is ${mins} minutes long, which exceeds the 3-hour (180-minute) maximum limit.`,
+    };
+  }
+
+  const rawBaseTitle = path.basename(
+    opts.originalFilename,
+    path.extname(opts.originalFilename)
+  );
+  const title = (opts.title ?? '').trim() || rawBaseTitle || 'Untitled Video';
+
+  const project: VideoProject = {
+    id: projectId,
+    ownerId: opts.uid,
+    title,
+    sourceType: 'upload',
+    originalFilename: opts.originalFilename,
+    videoUrl: `/media/uploads/${opts.storedFilename}`,
+    durationSec: meta.durationSec,
+    width: meta.width,
+    height: meta.height,
+    fps: meta.fps,
+    fileSizeBytes: opts.fileSize,
+    hasAudioStream: meta.hasAudioStream,
+    detectedLanguage: 'Pending analysis',
+    dialect: opts.dialect ?? settings.defaultDialect,
+    defaultVoiceId: opts.voiceId ?? settings.defaultVoiceId,
+    voiceProvider: opts.voiceProvider ?? settings.defaultVoiceProvider,
+    processingMode: opts.processingMode ?? 'subtitles-only',
+    status: 'uploaded',
+    processing: {
+      step: 1,
+      totalSteps: 6,
+      label: 'Video uploaded & inspected',
+      detail: `${meta.width}x${meta.height} · ${Math.round(meta.durationSec)}s ready for Somali subtitles.`,
+      progress: 100,
+    },
+    speakers: [],
+    segments: [],
+    subtitleStyle: { ...(settings.defaultSubtitleStyle ?? DEFAULT_SUBTITLE_STYLE) },
+    audioMix: {
+      removeOriginalDialogue: true,
+      dubVolume: 1.0,
+      bgVolume: 0.45,
+    },
+    exports: [],
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  };
+
+  saveProject(project);
+  return { statusCode: 201, project };
+}
+
+// Chunked video upload (bypasses Cloud Run 32 MB single-request ingress limit in live Chrome)
+app.post('/api/projects/upload/init', requireAuth, (req, res) => {
+  try {
+    cleanupExpiredChunkSessions();
+    const uid = req.authUser!.uid;
+    const body = (req.body ?? {}) as {
+      filename?: string;
+      mimeType?: string;
+      fileSize?: number;
+      totalChunks?: number;
+      title?: string;
+      dialect?: SomaliDialect;
+      voiceId?: SomaliVoiceId;
+      voiceProvider?: VoiceProviderId;
+      processingMode?: ProcessingMode;
+    };
+
+    const originalFilename = path.basename(String(body.filename || 'video.mp4')).slice(0, 240);
+    const ext = path.extname(originalFilename).toLowerCase();
+    const isVideoMime = typeof body.mimeType === 'string' && body.mimeType.startsWith('video/');
+    if (!ALLOWED_VIDEO_EXTENSIONS.has(ext) && !isVideoMime) {
+      res.status(400).json({
+        error: 'Unsupported file format. Please upload MP4, MOV, MKV, WEBM, or M4V.',
+      });
+      return;
+    }
+
+    const fileSize = Number(body.fileSize);
+    const totalChunks = Number(body.totalChunks);
+    if (
+      !Number.isFinite(fileSize) ||
+      fileSize <= 0 ||
+      fileSize > MAX_UPLOAD_BYTES ||
+      !Number.isInteger(totalChunks) ||
+      totalChunks < 1 ||
+      totalChunks > 2048
+    ) {
+      res.status(400).json({ error: 'Invalid file size or chunk parameters.' });
+      return;
+    }
+
+    const diskCheck = ensureDiskCapacity(fileSize, getActiveJobProjectIds());
+    if (!diskCheck.ok) {
+      res.status(507).json({
+        error: `Server storage is currently low (${diskCheck.freeMb} MB free). Delete older projects in Projects tab and retry.`,
+      });
+      return;
+    }
+
+    ensureDirectories();
+    fs.mkdirSync(CHUNK_TMP_DIR, { recursive: true });
+
+    const uploadId = `upl_${Date.now().toString(36)}_${crypto.randomBytes(6).toString('hex')}`;
+    const safeExt = ALLOWED_VIDEO_EXTENSIONS.has(ext) ? ext : '.mp4';
+    const tempPath = resolveSafePath(CHUNK_TMP_DIR, `${uploadId}.part`);
+    fs.writeFileSync(tempPath, Buffer.alloc(0));
+
+    chunkedUploadSessions.set(uploadId, {
+      uploadId,
+      uid,
+      originalFilename,
+      safeExt,
+      tempPath,
+      totalChunks,
+      receivedChunks: 0,
+      totalBytes: 0,
+      createdAt: Date.now(),
+      title: body.title,
+      dialect: body.dialect,
+      voiceId: body.voiceId,
+      voiceProvider: body.voiceProvider,
+      processingMode: body.processingMode,
+    });
+
+    res.status(201).json({ uploadId });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Failed to initialize video upload.';
+    res.status(400).json({ error: message });
+  }
+});
+
+app.post(
+  '/api/projects/upload/chunk/:uploadId/:chunkIndex',
+  requireAuth,
+  express.raw({ type: 'application/octet-stream', limit: '12mb' }),
+  async (req, res) => {
+    try {
+      const uploadId = String(req.params.uploadId || '');
+      if (!/^upl_[a-zA-Z0-9_-]{8,64}$/.test(uploadId)) {
+        res.status(400).json({ error: 'Invalid upload session identifier.' });
+        return;
+      }
+      const session = chunkedUploadSessions.get(uploadId);
+      if (!session || session.uid !== req.authUser!.uid) {
+        res.status(404).json({ error: 'Upload session not found or expired. Please retry upload.' });
+        return;
+      }
+
+      const chunkIndex = Number(req.params.chunkIndex);
+      if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= session.totalChunks) {
+        res.status(400).json({ error: 'Invalid chunk index.' });
+        return;
+      }
+      if (chunkIndex < session.receivedChunks) {
+        // Idempotent retry for an already-accepted chunk
+        res.json({ ok: true, receivedChunks: session.receivedChunks });
+        return;
+      }
+      if (chunkIndex !== session.receivedChunks) {
+        res.status(409).json({
+          error: `Out-of-order upload chunk (expected ${session.receivedChunks}, got ${chunkIndex}).`,
+        });
+        return;
+      }
+
+      const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      if (buf.length === 0) {
+        res.status(400).json({ error: 'Empty upload chunk received.' });
+        return;
+      }
+      if (session.totalBytes + buf.length > MAX_UPLOAD_BYTES) {
+        res.status(413).json({ error: 'Uploaded video exceeds the 10 GB limit.' });
+        return;
+      }
+
+      await fs.promises.appendFile(session.tempPath, buf);
+      session.receivedChunks += 1;
+      session.totalBytes += buf.length;
+      res.json({ ok: true, receivedChunks: session.receivedChunks });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to store upload chunk.';
+      res.status(500).json({ error: message });
+    }
+  }
+);
+
+app.post('/api/projects/upload/complete/:uploadId', requireAuth, async (req, res) => {
+  const uploadId = String(req.params.uploadId || '');
+  const session = /^upl_[a-zA-Z0-9_-]{8,64}$/.test(uploadId)
+    ? chunkedUploadSessions.get(uploadId)
+    : undefined;
+
+  if (!session || session.uid !== req.authUser!.uid) {
+    res.status(404).json({ error: 'Upload session not found or expired.' });
+    return;
+  }
+
+  try {
+    if (session.receivedChunks !== session.totalChunks || !fs.existsSync(session.tempPath)) {
+      res.status(400).json({
+        error: `Upload incomplete (${session.receivedChunks}/${session.totalChunks} chunks received).`,
+      });
+      return;
+    }
+
+    ensureDirectories();
+    const storedFilename = `${Date.now()}_${crypto.randomBytes(6).toString('hex')}${session.safeExt}`;
+    const finalPath = resolveSafePath(UPLOADS_DIR, storedFilename);
+    fs.renameSync(session.tempPath, finalPath);
+    chunkedUploadSessions.delete(uploadId);
+
+    const result = await createProjectFromUploadedFile({
+      uid: session.uid,
+      filePath: finalPath,
+      storedFilename,
+      originalFilename: session.originalFilename,
+      fileSize: session.totalBytes,
+      title: session.title,
+      dialect: session.dialect,
+      voiceId: session.voiceId,
+      voiceProvider: session.voiceProvider,
+      processingMode: session.processingMode,
+    });
+
+    if (result.error || !result.project) {
+      res.status(result.statusCode).json({ error: result.error || 'Failed to inspect video.' });
+      return;
+    }
+
+    res.status(201).json({ project: result.project });
+  } catch (err) {
+    if (fs.existsSync(session.tempPath)) {
+      fs.rmSync(session.tempPath, { force: true });
+    }
+    chunkedUploadSessions.delete(uploadId);
+    const message = err instanceof Error ? err.message : 'Failed to finalize uploaded video.';
+    res.status(500).json({ error: message });
+  }
+});
+
+app.delete('/api/projects/upload/:uploadId', requireAuth, (req, res) => {
+  const uploadId = String(req.params.uploadId || '');
+  const session = /^upl_[a-zA-Z0-9_-]{8,64}$/.test(uploadId)
+    ? chunkedUploadSessions.get(uploadId)
+    : undefined;
+  if (session && session.uid === req.authUser!.uid) {
+    if (fs.existsSync(session.tempPath)) {
+      fs.rmSync(session.tempPath, { force: true });
+    }
+    chunkedUploadSessions.delete(uploadId);
+  }
+  res.json({ ok: true });
+});
+
+// Direct upload for small videos & inspect media metadata
 app.post('/api/projects/upload', requireAuth, upload.single('video'), async (req, res) => {
   try {
     const uid = req.authUser!.uid;
     if (!req.file) {
       res.status(400).json({ error: 'No video file uploaded.' });
-      return;
-    }
-
-    const settings = getSettings(uid);
-    const projectId = `nv_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
-    const meta = await probeMedia(req.file.path);
-
-    if (meta.durationSec > MAX_MOVIE_DURATION_SEC) {
-      if (fs.existsSync(req.file.path)) {
-        fs.rmSync(req.file.path, { force: true });
-      }
-      const mins = Math.round(meta.durationSec / 60);
-      res.status(400).json({
-        error: `This film is ${mins} minutes long, which exceeds the 3-hour (180-minute) maximum limit.`,
-      });
       return;
     }
 
@@ -561,53 +1077,25 @@ app.post('/api/projects/upload', requireAuth, upload.single('video'), async (req
       processingMode?: ProcessingMode;
     };
 
-    const rawBaseTitle = path.basename(
-      req.file.originalname,
-      path.extname(req.file.originalname)
-    );
-    const title = (body.title ?? '').trim() || rawBaseTitle || 'Untitled Video';
-
-    const project: VideoProject = {
-      id: projectId,
-      ownerId: uid,
-      title,
-      sourceType: 'upload',
+    const result = await createProjectFromUploadedFile({
+      uid,
+      filePath: req.file.path,
+      storedFilename: req.file.filename,
       originalFilename: req.file.originalname,
-      videoUrl: `/media/uploads/${req.file.filename}`,
-      durationSec: meta.durationSec,
-      width: meta.width,
-      height: meta.height,
-      fps: meta.fps,
-      fileSizeBytes: req.file.size,
-      hasAudioStream: meta.hasAudioStream,
-      detectedLanguage: 'Pending analysis',
-      dialect: body.dialect ?? settings.defaultDialect,
-      defaultVoiceId: body.voiceId ?? settings.defaultVoiceId,
-      voiceProvider: body.voiceProvider ?? settings.defaultVoiceProvider,
-      processingMode: body.processingMode ?? 'subtitles-only',
-      status: 'uploaded',
-      processing: {
-        step: 1,
-        totalSteps: 6,
-        label: 'Video uploaded & inspected',
-        detail: `${meta.width}x${meta.height} · ${Math.round(meta.durationSec)}s ready for Somali subtitles.`,
-        progress: 100,
-      },
-      speakers: [],
-      segments: [],
-      subtitleStyle: { ...(settings.defaultSubtitleStyle ?? DEFAULT_SUBTITLE_STYLE) },
-      audioMix: {
-        removeOriginalDialogue: true,
-        dubVolume: 1.0,
-        bgVolume: 0.45,
-      },
-      exports: [],
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    };
+      fileSize: req.file.size,
+      title: body.title,
+      dialect: body.dialect,
+      voiceId: body.voiceId,
+      voiceProvider: body.voiceProvider,
+      processingMode: body.processingMode,
+    });
 
-    saveProject(project);
-    res.status(201).json({ project });
+    if (result.error || !result.project) {
+      res.status(result.statusCode).json({ error: result.error || 'Failed to inspect video.' });
+      return;
+    }
+
+    res.status(201).json({ project: result.project });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Failed to inspect uploaded video.';
     res.status(500).json({ error: message });
@@ -1368,6 +1856,17 @@ app.post('/api/projects/:id/export', requireAuth, async (req, res) => {
       : resolveSafePath(UPLOADS_DIR, path.basename(project.videoUrl));
     const mixedDubAudioPath = path.join(projectWorkDir, 'mixed_dub.m4a');
 
+    if (ext === 'mp4') {
+      const estimatedBytes = Math.max(25 * 1024 * 1024, project.fileSizeBytes || 0);
+      const diskCheck = ensureDiskCapacity(estimatedBytes, getActiveJobProjectIds());
+      if (!diskCheck.ok) {
+        res.status(507).json({
+          error: `Server storage is currently low (${diskCheck.freeMb} MB free) for video rendering. Delete older projects or export lightweight SRT/VTT/ASS subtitles.`,
+        });
+        return;
+      }
+    }
+
     const sizeBytes = await renderVideoExport({
       videoPath,
       mixedDubAudioPath,
@@ -1395,11 +1894,16 @@ app.post('/api/projects/:id/export', requireAuth, async (req, res) => {
       createdAt: new Date().toISOString(),
     };
 
-    const updated = updateProject(project.id, (cur) => ({
+    updateProject(project.id, (cur) => ({
       ...cur,
       exports: [artifact, ...cur.exports],
     }));
 
+    if (ext === 'mp4') {
+      pruneOldProjectVideoExports(project.id, 2);
+    }
+
+    const updated = getProjectById(project.id) ?? project;
     res.json({ artifact, project: updated });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Export failed.';
@@ -1427,6 +1931,15 @@ app.use(
   }
 );
 
+// Ensure unknown API/media endpoints return JSON 404 instead of SPA index.html
+app.all('/api/*', (_req, res) => {
+  res.status(404).json({ error: 'API endpoint not found.' });
+});
+
+app.all('/media/*', (_req, res) => {
+  res.status(404).json({ error: 'Media resource not found.' });
+});
+
 // Vite / Static Frontend Hosting
 async function startServer(): Promise<void> {
   if (process.env.NODE_ENV !== 'production') {
@@ -1438,8 +1951,24 @@ async function startServer(): Promise<void> {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
+    app.use(
+      '/assets',
+      express.static(path.join(distDir, 'assets'), {
+        maxAge: '1y',
+        immutable: true,
+      })
+    );
+    app.use(
+      express.static(distDir, {
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('.html')) {
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+          }
+        },
+      })
+    );
     app.get('*', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
@@ -1450,6 +1979,15 @@ async function startServer(): Promise<void> {
     if (recovered > 0) {
       console.log(`Recovered ${recovered} interrupted job(s) from previous session.`);
     }
+    const { removedItems } = runServerStorageCleanup(getActiveJobProjectIds());
+    if (removedItems > 0) {
+      console.log(`Cleaned ${removedItems} stale server storage item(s) on startup.`);
+    }
+    const cleanupTimer = setInterval(() => {
+      cleanupExpiredChunkSessions();
+      runServerStorageCleanup(getActiveJobProjectIds());
+    }, 10 * 60 * 1000);
+    cleanupTimer.unref();
   });
   httpServer.requestTimeout = 0; // Allow multi-gigabyte 3-hour movie uploads & long exports
   httpServer.headersTimeout = 120_000;

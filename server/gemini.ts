@@ -194,8 +194,8 @@ async function generateWithFallback(opts: {
     return await withRetry(() => callModel('gemini-4-hydrogen', true), 2);
   } catch (primaryErr) {
     if (isHighDemandOrTransientError(primaryErr)) {
-      // Automatic fallback to gemini-3.1-flash-lite during transient demand spikes
-      return await withRetry(() => callModel('gemini-3.1-flash-lite', false), 2);
+      // Automatic fallback to gemini-3.5-flash-lite during transient demand spikes
+      return await withRetry(() => callModel('gemini-3.5-flash-lite', false), 2);
     }
     throw primaryErr;
   }
@@ -298,7 +298,7 @@ export async function analyzeAndTranslateAudioChunk(opts: {
     throw new Error('GEMINI_API_KEY is not configured in server secrets.');
   }
 
-  const audioBytes = fs.readFileSync(opts.mp3Path);
+  const audioBytes = await fs.promises.readFile(opts.mp3Path);
   const base64Audio = audioBytes.toString('base64');
   const audioPart = {
     inlineData: {
@@ -307,48 +307,14 @@ export async function analyzeAndTranslateAudioChunk(opts: {
     },
   };
 
-  const transcribePrompt =
-    'Transcribe ALL human speech, narration, lectures, Quranic recitation (in accurate Arabic script), poetry, and vocals heard in this audio—even if accompanied by loud background music, reverb, sound effects, or melodic recitation tone. Do NOT skip melodic Quran recitation or speech behind music. Only respond with "[NO_SPEECH]" if there is strictly zero human voice anywhere in the audio.';
-
-  let rawTranscript = '';
-  try {
-    rawTranscript = await withRetry(async () => {
-      const res = await betaAi.models.generateContent({
-        model: 'gemini-3.5-transcribe',
-        contents: {
-          parts: [audioPart, { text: transcribePrompt }],
-        },
-      });
-      return (res.text ?? '').trim();
-    });
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    if (msg.includes('NOT_FOUND') || msg.includes('404') || msg.includes('not found')) {
-      const res = await generateWithFallback({
-        contents: {
-          parts: [audioPart, { text: transcribePrompt }],
-        },
-      });
-      rawTranscript = (res.text ?? '').trim();
-    } else if (!isHighDemandOrTransientError(err)) {
-      throw err;
-    }
-  }
-
-  // Note: If gemini-3.5-transcribe returns "[NO_SPEECH]" or empty (which can happen on melodic Quran recitation
-  // or speech mixed with loud music), DO NOT give up early—let the multimodal model listen directly to the audio.
-  const hasAsrText = Boolean(rawTranscript && rawTranscript !== '[NO_SPEECH]');
-  const asrReferenceBlock = hasAsrText
-    ? `Verbatim ASR transcript for reference:\n"""\n${rawTranscript}\n"""\n`
-    : 'ASR pre-pass was uncertain (audio may contain melodic Quranic recitation, Arabic, or speech layered over loud music). Listen directly and carefully to the attached audio track itself.\n';
-
   const dialectRule = DIALECT_INSTRUCTIONS[opts.dialect];
   const contextLine = opts.previousTranscriptHint
     ? `Previous context from earlier in the video: "${opts.previousTranscriptHint}"\n`
     : '';
   const glossaryBlock = buildGlossaryPromptBlock(opts.glossary);
 
-  const structuredPrompt = `You are an expert audiovisual translator, Quranic/Arabic specialist, speaker diarizer, and Somali dubbing director.
+  const buildStructuredPrompt = (asrReferenceBlock: string) =>
+    `You are an expert audiovisual translator, Quranic/Arabic specialist, speaker diarizer, and Somali dubbing director.
 Listen carefully to the attached audio (duration: ${opts.chunkDurationSec.toFixed(2)} seconds).
 ${asrReferenceBlock}${contextLine}${glossaryBlock}
 Your tasks:
@@ -365,15 +331,16 @@ Your tasks:
 
 Return JSON matching the schema.`;
 
-  const res = await generateWithFallback({
+  // Fast single-pass multimodal transcription + diarization + Somali translation (2x faster & half API load)
+  const primaryRes = await generateWithFallback({
     contents: {
-      parts: [audioPart, { text: structuredPrompt }],
+      parts: [audioPart, { text: buildStructuredPrompt('') }],
     },
     responseMimeType: 'application/json',
     responseSchema: SEGMENT_SCHEMA,
   });
 
-  const analysis = safeParseJson<{
+  type RawAnalysisPayload = {
     detectedLanguage?: string;
     segments?: Array<{
       startSec: number;
@@ -384,11 +351,51 @@ Return JSON matching the schema.`;
       somaliText: string;
       emotion: string;
     }>;
-  }>(res.text, {});
+  };
+
+  let analysis = safeParseJson<RawAnalysisPayload>(primaryRes.text, {});
+  let normalized = normalizeSegments(analysis.segments ?? [], opts.chunkDurationSec, 0);
+
+  // Rescue pass using dedicated ASR only when single-pass found 0 segments on a >= 2s clip
+  if (normalized.length === 0 && opts.chunkDurationSec >= 2) {
+    try {
+      const transcribePrompt =
+        'Transcribe ALL human speech, narration, lectures, Quranic recitation (in accurate Arabic script), poetry, and vocals heard in this audio—even with loud music or reverb. Respond "[NO_SPEECH]" only if strictly zero human voice exists.';
+      const asrRes = await withRetry(
+        () =>
+          betaAi.models.generateContent({
+            model: 'gemini-3.5-transcribe',
+            contents: { parts: [audioPart, { text: transcribePrompt }] },
+          }),
+        1
+      );
+      const rawTranscript = (asrRes.text ?? '').trim();
+      if (rawTranscript && rawTranscript !== '[NO_SPEECH]') {
+        const rescueRes = await generateWithFallback({
+          contents: {
+            parts: [
+              audioPart,
+              {
+                text: buildStructuredPrompt(
+                  `Verbatim ASR transcript for reference:\n"""\n${rawTranscript}\n"""\n`
+                ),
+              },
+            ],
+          },
+          responseMimeType: 'application/json',
+          responseSchema: SEGMENT_SCHEMA,
+        });
+        analysis = safeParseJson<RawAnalysisPayload>(rescueRes.text, analysis);
+        normalized = normalizeSegments(analysis.segments ?? [], opts.chunkDurationSec, 0);
+      }
+    } catch {
+      // Ignore rescue pass errors and return primary result cleanly
+    }
+  }
 
   return {
     detectedLanguage: analysis.detectedLanguage?.trim() || 'Detected Speech',
-    segments: normalizeSegments(analysis.segments ?? [], opts.chunkDurationSec, 0),
+    segments: normalized,
   };
 }
 

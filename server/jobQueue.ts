@@ -42,7 +42,13 @@ import {
 } from './youtube.ts';
 
 const queue: string[] = [];
-let activeProjectId: string | null = null;
+const activeProjectIds = new Set<string>();
+const MAX_CONCURRENT_JOBS = 2;
+const CHUNK_CONCURRENCY = 3;
+
+export function getActiveJobProjectIds(): Set<string> {
+  return new Set([...activeProjectIds, ...queue]);
+}
 
 function setProgress(
   projectId: string,
@@ -102,7 +108,25 @@ async function runPipeline(projectId: string): Promise<void> {
 
   const projectWorkDir = resolveSafePath(WORK_DIR, projectId);
   const dubClipsDir = path.join(projectWorkDir, 'dub_clips');
+  const asrChunksDir = path.join(projectWorkDir, 'asr_chunks');
   fs.mkdirSync(dubClipsDir, { recursive: true });
+
+  try {
+    await runPipelineBody(project, projectWorkDir, dubClipsDir);
+  } finally {
+    // Always remove temporary ASR MP3 chunks so server disk never fills up
+    if (fs.existsSync(asrChunksDir)) {
+      fs.rmSync(asrChunksDir, { recursive: true, force: true });
+    }
+  }
+}
+
+async function runPipelineBody(
+  project: VideoProject,
+  projectWorkDir: string,
+  dubClipsDir: string
+): Promise<void> {
+  const projectId = project.id;
 
   const isYouTube = project.sourceType === 'youtube' && Boolean(project.youtubeUrl);
   const bgBedPath = path.join(projectWorkDir, 'background_bed.m4a');
@@ -398,38 +422,64 @@ async function runPipeline(projectId: string): Promise<void> {
       throw new Error('Could not extract audio stream from the uploaded video.');
     }
 
-    // Step 3 & Step 4: Transcribe, diarize, and translate chunk by chunk into Somali
+    // Step 3 & Step 4: Transcribe, diarize, and translate audio chunks in bounded parallel batches (up to 3x faster)
     setProgress(
       projectId,
       3,
       'Transcribing dialogue & detecting speakers',
-      `Processing ${audioChunks.length} audio segment${audioChunks.length > 1 ? 's' : ''} with multilingual speech recognition.`,
+      `Processing ${audioChunks.length} audio segment${audioChunks.length > 1 ? 's' : ''} with fast multilingual AI.`,
       30
     );
 
-    for (let cIdx = 0; cIdx < audioChunks.length; cIdx++) {
-      const chunk = audioChunks[cIdx];
-      const chunkDur = await probeAudioDuration(chunk.path);
+    const chunkResults: Array<ChunkAnalysisResult | null> = new Array(audioChunks.length).fill(null);
+    let completedChunks = 0;
 
-      setProgress(
-        projectId,
-        4,
-        'Translating dialogue into Somali',
-        `Translating segment ${cIdx + 1}/${audioChunks.length} (${formatClockRange(chunk.offsetSec, chunk.offsetSec + (chunkDur || 60))}) into natural Somali.`,
-        30 + Math.round(((cIdx + 0.5) / audioChunks.length) * 24)
+    for (let batchStart = 0; batchStart < audioChunks.length; batchStart += CHUNK_CONCURRENCY) {
+      const batch = audioChunks.slice(batchStart, batchStart + CHUNK_CONCURRENCY);
+      const batchStartHint = previousHint;
+
+      await Promise.all(
+        batch.map(async (chunk, offsetInBatch) => {
+          const cIdx = batchStart + offsetInBatch;
+          const chunkDur = await probeAudioDuration(chunk.path);
+
+          try {
+            const result = await analyzeAndTranslateAudioChunk({
+              mp3Path: chunk.path,
+              chunkDurationSec: chunkDur > 0 ? chunkDur : 60,
+              dialect: project.dialect,
+              previousTranscriptHint: offsetInBatch === 0 ? batchStartHint : '',
+              glossary,
+            });
+            chunkResults[cIdx] = result;
+          } finally {
+            // Free disk space immediately after each chunk is transcribed
+            if (fs.existsSync(chunk.path)) {
+              fs.rmSync(chunk.path, { force: true });
+            }
+          }
+
+          completedChunks += 1;
+          setProgress(
+            projectId,
+            4,
+            'Translating dialogue into Somali',
+            `Translated ${completedChunks}/${audioChunks.length} audio segments (${formatClockRange(chunk.offsetSec, chunk.offsetSec + (chunkDur || 60))}).`,
+            30 + Math.round((completedChunks / audioChunks.length) * 48)
+          );
+        })
       );
 
-      const result = await analyzeAndTranslateAudioChunk({
-        mp3Path: chunk.path,
-        chunkDurationSec: chunkDur > 0 ? chunkDur : 60,
-        dialect: project.dialect,
-        previousTranscriptHint: previousHint,
-        glossary,
-      });
+      // Append completed batch in strict chronological order
+      for (let offsetInBatch = 0; offsetInBatch < batch.length; offsetInBatch++) {
+        const cIdx = batchStart + offsetInBatch;
+        const res = chunkResults[cIdx];
+        if (res) {
+          appendChunkResult(res, batch[offsetInBatch].offsetSec);
+        }
+      }
 
-      appendChunkResult(result, chunk.offsetSec);
-
-      // Persist partial progress on long movies after every chunk
+      // Persist partial progress after each parallel batch
       updateProject(projectId, (cur) => ({
         ...cur,
         detectedLanguage,
@@ -589,10 +639,8 @@ function formatPipelineError(err: unknown): string {
   return raw;
 }
 
-async function processNext(): Promise<void> {
-  if (activeProjectId || queue.length === 0) return;
-  const nextId = queue.shift()!;
-  activeProjectId = nextId;
+async function runWorkerSlot(nextId: string): Promise<void> {
+  activeProjectIds.add(nextId);
 
   try {
     await runPipeline(nextId);
@@ -613,10 +661,16 @@ async function processNext(): Promise<void> {
       // Project may have been deleted
     }
   } finally {
-    activeProjectId = null;
-    if (queue.length > 0) {
-      void processNext();
-    }
+    activeProjectIds.delete(nextId);
+    pumpQueue();
+  }
+}
+
+function pumpQueue(): void {
+  while (activeProjectIds.size < MAX_CONCURRENT_JOBS && queue.length > 0) {
+    const nextId = queue.shift()!;
+    if (activeProjectIds.has(nextId)) continue;
+    void runWorkerSlot(nextId);
   }
 }
 
@@ -629,19 +683,19 @@ export function enqueueProjectJob(projectId: string): void {
       step: 1,
       totalSteps: 6,
       label: 'Queued for Somali subtitle AI',
-      detail: 'Waiting for background worker slot.',
+      detail: 'Starting fast background subtitle worker.',
       progress: 8,
     },
   }));
 
-  if (!queue.includes(projectId) && activeProjectId !== projectId) {
+  if (!queue.includes(projectId) && !activeProjectIds.has(projectId)) {
     queue.push(projectId);
   }
-  void processNext();
+  pumpQueue();
 }
 
 export function isProjectQueuedOrActive(projectId: string): boolean {
-  return activeProjectId === projectId || queue.includes(projectId);
+  return activeProjectIds.has(projectId) || queue.includes(projectId);
 }
 
 export function cleanupStaleWorkArtifacts(targetProjectId?: string): number {
@@ -654,7 +708,7 @@ export function cleanupStaleWorkArtifacts(targetProjectId?: string): number {
     : fs.readdirSync(WORK_DIR);
 
   for (const dirName of dirs) {
-    if (dirName === activeProjectId) continue;
+    if (dirName === '_chunk_uploads' || activeProjectIds.has(dirName)) continue;
     const dirPath = path.join(WORK_DIR, dirName);
     let stat: fs.Stats;
     try {
@@ -668,6 +722,7 @@ export function cleanupStaleWorkArtifacts(targetProjectId?: string): number {
       if (
         entry.startsWith('mix_tmp_') ||
         entry === 'asr_chunks' ||
+        entry.startsWith('export_') ||
         entry.endsWith('.tmp')
       ) {
         fs.rmSync(path.join(dirPath, entry), { recursive: true, force: true });

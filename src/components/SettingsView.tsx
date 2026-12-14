@@ -1,4 +1,11 @@
-import { Loader2, Save, Trash2, Wrench } from 'lucide-react';
+import {
+  ExternalLink,
+  Loader2,
+  MessageCircle,
+  Save,
+  Trash2,
+  Wrench,
+} from 'lucide-react';
 import { useState } from 'react';
 import {
   clearAllProjects,
@@ -303,6 +310,51 @@ export function SettingsView({
             All projects, videos, and cached media files have been cleared.
           </div>
         )}
+      </section>
+
+      <section className="rounded-xl border border-white/10 bg-[#11131D] p-6 space-y-4">
+        <div>
+          <h2 className="text-base font-semibold text-white">
+            La Xiriir &amp; Taageero (Contact &amp; Community)
+          </h2>
+          <p className="text-xs text-[#8D95B0] mt-0.5">
+            Haddii aad u baahan tahay caawimaad toos ah ama aad rabto inaad nagala socoto baraha bulshada.
+          </p>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <a
+            href="https://wa.me/252905149657?s=t"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="flex items-center justify-between gap-3 px-4 py-3 rounded-lg border border-emerald-500/30 bg-emerald-500/10 hover:bg-emerald-500/15 transition-colors"
+          >
+            <div className="flex items-center gap-3 min-w-0">
+              <MessageCircle className="w-4 h-4 text-emerald-400 shrink-0" />
+              <div className="min-w-0">
+                <div className="text-xs font-semibold text-white">WhatsApp Support</div>
+                <div className="text-[11px] text-[#9BA3BE] font-mono">+252 90 514 9657</div>
+              </div>
+            </div>
+            <ExternalLink className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
+          </a>
+
+          <a
+            href="https://www.tiktok.com/@87.824"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="flex items-center justify-between gap-3 px-4 py-3 rounded-lg border border-cyan-500/30 bg-cyan-500/10 hover:bg-cyan-500/15 transition-colors"
+          >
+            <div className="flex items-center gap-3 min-w-0">
+              <ExternalLink className="w-4 h-4 text-[#22D3EE] shrink-0" />
+              <div className="min-w-0">
+                <div className="text-xs font-semibold text-white">TikTok (Z U K O)</div>
+                <div className="text-[11px] text-[#9BA3BE] font-mono">@87.824</div>
+              </div>
+            </div>
+            <ExternalLink className="w-3.5 h-3.5 text-[#22D3EE] shrink-0" />
+          </a>
+        </div>
       </section>
     </div>
   );

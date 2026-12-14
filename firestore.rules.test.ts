@@ -135,4 +135,24 @@ export const DIRTY_DOZEN_CASES: DirtyDozenCase[] = [
     },
     expected: 'PERMISSION_DENIED',
   },
+  {
+    id: 13,
+    name: 'Non-admin listing all userSessions',
+    operation: 'list',
+    path: '/userSessions',
+    actorUid: 'user_a',
+    emailVerified: true,
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 14,
+    name: 'Non-admin resolving a studioAlert',
+    operation: 'update',
+    path: '/studioAlerts/alt_123',
+    actorUid: 'user_a',
+    emailVerified: true,
+    payload: { resolved: true },
+    expected: 'PERMISSION_DENIED',
+  },
 ];
+

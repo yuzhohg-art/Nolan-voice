@@ -324,6 +324,207 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "UserPresenceSession": {
+      "title": "User Presence & Location Session",
+      "description": "Live user online/offline status, current studio activity, device summary, and consented location metadata visible to the owner and verified admin.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 200
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "photoUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "status": {
+          "type": "string",
+          "enum": ["online", "offline"],
+          "maxLength": 16
+        },
+        "currentTab": {
+          "type": "string",
+          "enum": ["home", "upload", "subtitles", "glossary", "projects", "settings", "admin"],
+          "maxLength": 24
+        },
+        "currentActivity": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "activeProjectId": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "activeProjectTitle": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "hasActiveError": {
+          "type": "boolean"
+        },
+        "lastErrorSummary": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "locationPermission": {
+          "type": "string",
+          "enum": ["prompt", "granted", "denied", "unavailable"],
+          "maxLength": 24
+        },
+        "locationLabel": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "latitude": {
+          "type": "number"
+        },
+        "longitude": {
+          "type": "number"
+        },
+        "timezone": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "deviceInfo": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "loginCount": {
+          "type": "number"
+        },
+        "lastLoginAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "lastSeenAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "lastLogoutAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "email",
+        "displayName",
+        "status",
+        "currentTab",
+        "currentActivity",
+        "hasActiveError",
+        "locationPermission",
+        "loginCount",
+        "lastLoginAt",
+        "lastSeenAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "StudioActivityAlert": {
+      "title": "Studio Activity & Error Alert",
+      "description": "Chronological login, logout, location, and error events monitored and resolved by the verified studio admin.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 200
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "photoUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "type": {
+          "type": "string",
+          "enum": ["login", "logout", "error", "location"],
+          "maxLength": 24
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "locationLabel": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "projectId": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "projectTitle": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "resolved": {
+          "type": "boolean"
+        },
+        "resolvedNote": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "resolvedBy": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "resolvedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "uid",
+        "email",
+        "displayName",
+        "type",
+        "message",
+        "resolved",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -331,7 +532,7 @@
       "schema": {
         "$ref": "#/entities/UserStudioProfile"
       },
-      "description": "Private profile and studio defaults readable and writable solely by the matching authenticated user."
+      "description": "Private profile and studio defaults readable by the owner or verified studio admin."
     },
     "/users/{userId}/glossary/{entryId}": {
       "schema": {
@@ -343,13 +544,25 @@
       "schema": {
         "$ref": "#/entities/VideoProject"
       },
-      "description": "User-owned video subtitle projects scoped strictly by ownerId."
+      "description": "User-owned video subtitle projects scoped by ownerId and viewable/repairable by verified admin."
     },
     "/projects/{projectId}/cueChunks/{chunkId}": {
       "schema": {
         "$ref": "#/entities/ProjectCueChunk"
       },
       "description": "Bounded batches of subtitle dialogue cues belonging to a parent project."
+    },
+    "/userSessions/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserPresenceSession"
+      },
+      "description": "Real-time presence, location, device, and current work status per user, monitored by the verified admin."
+    },
+    "/studioAlerts/{alertId}": {
+      "schema": {
+        "$ref": "#/entities/StudioActivityAlert"
+      },
+      "description": "Real-time login, logout, location, and error alerts for admin monitoring and issue resolution."
     }
   }
 }

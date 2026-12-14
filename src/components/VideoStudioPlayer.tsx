@@ -83,6 +83,20 @@ function loadYouTubeIframeApi(): Promise<void> {
 
 const SPEED_OPTIONS = [0.75, 1, 1.25, 1.5, 2];
 
+const NEON_COLORS = new Set(['#22D3EE', '#F472B6', '#38BDF8', '#A855F7']);
+
+function getSubtitleTextShadow(style: SubtitleStyle, isOverlay: boolean): string {
+  if (!style.outline) return 'none';
+  const upper = style.textColor.toUpperCase();
+  const baseOutline = isOverlay
+    ? '0 1px 3px rgba(0,0,0,0.95), 0 0 8px rgba(0,0,0,0.85)'
+    : '0 1px 2px rgba(0,0,0,0.9)';
+  if (NEON_COLORS.has(upper)) {
+    return `${baseOutline}, 0 0 14px ${upper}66`;
+  }
+  return baseOutline;
+}
+
 function findActiveSegment(
   sortedSegments: DialogueSegment[],
   t: number
@@ -489,9 +503,7 @@ export function VideoStudioPlayer({
                   fontSize: `${Math.max(15, Math.round(subtitleStyle.fontSize * 0.72))}px`,
                   color: subtitleStyle.textColor,
                   fontWeight: subtitleStyle.bold ? 700 : 400,
-                  textShadow: subtitleStyle.outline
-                    ? '0 1px 3px rgba(0,0,0,0.95), 0 0 8px rgba(0,0,0,0.85)'
-                    : 'none',
+                  textShadow: getSubtitleTextShadow(subtitleStyle, true),
                 }}
               >
                 <AnimatedWordCaption
@@ -576,9 +588,7 @@ export function VideoStudioPlayer({
                     fontSize: `${Math.max(17, Math.round(subtitleStyle.fontSize * 0.8))}px`,
                     color: subtitleStyle.textColor,
                     fontWeight: subtitleStyle.bold ? 700 : 400,
-                    textShadow: subtitleStyle.outline
-                      ? '0 1px 2px rgba(0,0,0,0.9)'
-                      : 'none',
+                    textShadow: getSubtitleTextShadow(subtitleStyle, false),
                   }}
                 >
                   <AnimatedWordCaption

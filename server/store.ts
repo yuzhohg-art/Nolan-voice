@@ -1,9 +1,11 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
   AppSettings,
   GlossaryEntry,
   SubtitleStyle,
+  UserPresenceRecord,
   VideoProject,
 } from '../src/types.ts';
 
@@ -16,6 +18,7 @@ export const OUTPUTS_DIR = path.resolve(ROOT_DIR, 'outputs');
 
 const PROJECTS_FILE = path.resolve(DATA_DIR, 'projects.json');
 const SETTINGS_FILE = path.resolve(DATA_DIR, 'settings.json');
+const PRESENCE_FILE = path.resolve(DATA_DIR, 'presence.json');
 
 export const DEFAULT_SUBTITLE_STYLE: SubtitleStyle = {
   fontFamily: 'Plus Jakarta Sans',
@@ -88,9 +91,222 @@ function readJsonFile<T>(filePath: string, fallback: T): T {
 function writeJsonAtomic(filePath: string, data: unknown): void {
   ensureDirectories();
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmpPath = `${filePath}.${process.pid}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf-8');
-  fs.renameSync(tmpPath, filePath);
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(3).toString('hex')}.tmp`;
+  try {
+    fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf-8');
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    if (fs.existsSync(tmpPath)) {
+      try {
+        fs.rmSync(tmpPath, { force: true });
+      } catch {
+        // Ignore cleanup failure
+      }
+    }
+    throw err;
+  }
+}
+
+export function getAvailableDiskBytes(): number | null {
+  try {
+    const stat = fs.statfsSync(ROOT_DIR);
+    return Number(stat.bavail) * Number(stat.bsize);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Keeps only the most recent N bulky MP4 video exports per project on disk while preserving
+ * all lightweight subtitle files (.srt, .vtt, .ass, .txt) and audio tracks.
+ */
+export function pruneOldProjectVideoExports(projectId: string, maxVideoExports = 2): number {
+  const safeId = validateProjectId(projectId);
+  const outDir = resolveSafePath(OUTPUTS_DIR, safeId);
+  if (!fs.existsSync(outDir)) return 0;
+
+  let removed = 0;
+  try {
+    const mp4Files = fs
+      .readdirSync(outDir)
+      .filter((f) => f.toLowerCase().endsWith('.mp4'))
+      .map((name) => {
+        const full = path.join(outDir, name);
+        let mtimeMs = 0;
+        try {
+          mtimeMs = fs.statSync(full).mtimeMs;
+        } catch {
+          mtimeMs = 0;
+        }
+        return { name, full, mtimeMs };
+      })
+      .sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+    if (mp4Files.length <= maxVideoExports) return 0;
+
+    const toRemove = mp4Files.slice(maxVideoExports);
+    const removedNames = new Set(toRemove.map((f) => f.name));
+    for (const file of toRemove) {
+      try {
+        fs.rmSync(file.full, { force: true });
+        removed += 1;
+      } catch {
+        // Ignore busy file
+      }
+    }
+
+    if (removed > 0) {
+      const existing = getProjectById(safeId);
+      if (existing && existing.exports.some((e) => removedNames.has(e.filename))) {
+        updateProject(safeId, (cur) => ({
+          ...cur,
+          exports: cur.exports.filter((e) => !removedNames.has(e.filename)),
+        }));
+      }
+    }
+  } catch {
+    // Ignore directory read errors
+  }
+
+  return removed;
+}
+
+/**
+ * Automatic disk hygiene to prevent container storage from ever filling up:
+ * 1) Cleans expired partial chunk uploads (>1h)
+ * 2) Removes orphaned uploads not referenced by any project (>20m old)
+ * 3) Removes orphaned work/ and outputs/ folders for deleted projects
+ * 4) Removes stale temporary processing files (asr_chunks, mix_tmp_*, export_*.ass, *.tmp)
+ * 5) Caps bulky MP4 export files per project to the latest 2 renders
+ */
+export function runServerStorageCleanup(activeIds: Set<string> = new Set()): {
+  removedItems: number;
+} {
+  ensureDirectories();
+  let removedItems = 0;
+  const now = Date.now();
+
+  const projects = getAllProjects();
+  const knownIds = new Set(projects.map((p) => p.id));
+  const referencedUploads = new Set(
+    projects
+      .map((p) => (p.videoUrl?.startsWith('/media/uploads/') ? path.basename(p.videoUrl) : ''))
+      .filter(Boolean)
+  );
+
+  // 1) Expired chunked upload partials
+  const chunkTmpDir = path.resolve(WORK_DIR, '_chunk_uploads');
+  if (fs.existsSync(chunkTmpDir)) {
+    for (const entry of fs.readdirSync(chunkTmpDir)) {
+      const full = path.join(chunkTmpDir, entry);
+      try {
+        const st = fs.statSync(full);
+        if (now - st.mtimeMs > 60 * 60 * 1000) {
+          fs.rmSync(full, { recursive: true, force: true });
+          removedItems += 1;
+        }
+      } catch {
+        // Ignore
+      }
+    }
+  }
+
+  // 2) Orphaned uploads (>20 min old so active uploads are never touched)
+  if (fs.existsSync(UPLOADS_DIR)) {
+    for (const entry of fs.readdirSync(UPLOADS_DIR)) {
+      if (referencedUploads.has(entry)) continue;
+      const full = path.join(UPLOADS_DIR, entry);
+      try {
+        const st = fs.statSync(full);
+        if (now - st.mtimeMs > 20 * 60 * 1000) {
+          fs.rmSync(full, { recursive: true, force: true });
+          removedItems += 1;
+        }
+      } catch {
+        // Ignore
+      }
+    }
+  }
+
+  // 3) Orphaned work/ directories & stale temp folders
+  if (fs.existsSync(WORK_DIR)) {
+    for (const dirName of fs.readdirSync(WORK_DIR)) {
+      if (dirName === '_chunk_uploads' || activeIds.has(dirName)) continue;
+      const dirPath = path.join(WORK_DIR, dirName);
+      if (!knownIds.has(dirName)) {
+        try {
+          fs.rmSync(dirPath, { recursive: true, force: true });
+          removedItems += 1;
+        } catch {
+          // Ignore
+        }
+        continue;
+      }
+
+      try {
+        if (!fs.statSync(dirPath).isDirectory()) continue;
+        for (const sub of fs.readdirSync(dirPath)) {
+          if (
+            sub === 'asr_chunks' ||
+            sub.startsWith('mix_tmp_') ||
+            sub.startsWith('export_') ||
+            sub.endsWith('.tmp')
+          ) {
+            fs.rmSync(path.join(dirPath, sub), { recursive: true, force: true });
+            removedItems += 1;
+          }
+        }
+      } catch {
+        // Ignore
+      }
+    }
+  }
+
+  // 4) Orphaned outputs/ directories & cap bulky MP4 exports per project
+  if (fs.existsSync(OUTPUTS_DIR)) {
+    for (const dirName of fs.readdirSync(OUTPUTS_DIR)) {
+      const dirPath = path.join(OUTPUTS_DIR, dirName);
+      if (!knownIds.has(dirName)) {
+        try {
+          fs.rmSync(dirPath, { recursive: true, force: true });
+          removedItems += 1;
+        } catch {
+          // Ignore
+        }
+        continue;
+      }
+      if (!activeIds.has(dirName)) {
+        try {
+          removedItems += pruneOldProjectVideoExports(dirName, 2);
+        } catch {
+          // Ignore
+        }
+      }
+    }
+  }
+
+  return { removedItems };
+}
+
+export function ensureDiskCapacity(
+  requiredBytes: number,
+  activeIds: Set<string> = new Set()
+): { ok: boolean; freeMb: number } {
+  const MIN_SAFETY_BUFFER = 200 * 1024 * 1024; // Keep at least 200 MB headroom
+  const targetBytes = Math.max(0, requiredBytes) + MIN_SAFETY_BUFFER;
+
+  let freeBytes = getAvailableDiskBytes();
+  if (freeBytes === null) return { ok: true, freeMb: -1 };
+
+  if (freeBytes < targetBytes) {
+    runServerStorageCleanup(activeIds);
+    freeBytes = getAvailableDiskBytes() ?? freeBytes;
+  }
+
+  return {
+    ok: freeBytes >= targetBytes,
+    freeMb: Math.round(freeBytes / (1024 * 1024)),
+  };
 }
 
 let projectsCache: VideoProject[] | null = null;
@@ -266,4 +482,82 @@ export function saveGlossary(entries: GlossaryEntry[], uid?: string): GlossaryEn
   const current = getSettings(uid);
   const saved = saveSettings({ ...current, glossary: entries }, uid);
   return saved.glossary ?? [];
+}
+
+let presenceCache: Record<string, UserPresenceRecord> | null = null;
+
+function readPresenceMap(): Record<string, UserPresenceRecord> {
+  ensureDirectories();
+  if (!presenceCache) {
+    presenceCache = readJsonFile<Record<string, UserPresenceRecord>>(PRESENCE_FILE, {});
+  }
+  return presenceCache;
+}
+
+export function getAllServerPresences(): UserPresenceRecord[] {
+  const map = readPresenceMap();
+  return Object.values(map).sort((a, b) => (a.lastSeenAt < b.lastSeenAt ? 1 : -1));
+}
+
+export function upsertUserPresence(
+  uid: string,
+  patch: Partial<UserPresenceRecord> & { email: string; displayName: string }
+): UserPresenceRecord {
+  const safeUid = validateUserId(uid);
+  const map = readPresenceMap();
+  const prev = map[safeUid];
+  const now = new Date().toISOString();
+
+  const next: UserPresenceRecord = {
+    uid: safeUid,
+    email: patch.email,
+    displayName: patch.displayName,
+    photoUrl: patch.photoUrl ?? prev?.photoUrl,
+    status: patch.status ?? prev?.status ?? 'online',
+    currentTab: patch.currentTab ?? prev?.currentTab ?? 'home',
+    currentActivity: patch.currentActivity ?? prev?.currentActivity ?? 'Active in Studio',
+    activeProjectId:
+      patch.activeProjectId !== undefined ? patch.activeProjectId : prev?.activeProjectId,
+    activeProjectTitle:
+      patch.activeProjectTitle !== undefined
+        ? patch.activeProjectTitle
+        : prev?.activeProjectTitle,
+    hasActiveError: patch.hasActiveError ?? prev?.hasActiveError ?? false,
+    lastErrorSummary:
+      patch.lastErrorSummary !== undefined ? patch.lastErrorSummary : prev?.lastErrorSummary,
+    locationPermission: patch.locationPermission ?? prev?.locationPermission ?? 'prompt',
+    locationLabel: patch.locationLabel ?? prev?.locationLabel,
+    latitude: patch.latitude ?? prev?.latitude,
+    longitude: patch.longitude ?? prev?.longitude,
+    timezone: patch.timezone ?? prev?.timezone,
+    deviceInfo: patch.deviceInfo ?? prev?.deviceInfo,
+    loginCount: Math.max(1, prev?.loginCount ?? patch.loginCount ?? 1),
+    lastLoginAt: patch.lastLoginAt ?? prev?.lastLoginAt ?? now,
+    lastSeenAt: now,
+    lastLogoutAt: patch.lastLogoutAt ?? prev?.lastLogoutAt,
+  };
+
+  map[safeUid] = next;
+  presenceCache = map;
+  writeJsonAtomic(PRESENCE_FILE, map);
+  return next;
+}
+
+export function markUserOffline(uid: string): UserPresenceRecord | null {
+  const safeUid = validateUserId(uid);
+  const map = readPresenceMap();
+  const prev = map[safeUid];
+  if (!prev) return null;
+  const now = new Date().toISOString();
+  const updated: UserPresenceRecord = {
+    ...prev,
+    status: 'offline',
+    currentActivity: 'Signed out',
+    lastLogoutAt: now,
+    lastSeenAt: now,
+  };
+  map[safeUid] = updated;
+  presenceCache = map;
+  writeJsonAtomic(PRESENCE_FILE, map);
+  return updated;
 }

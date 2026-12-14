@@ -63,28 +63,94 @@ const FONT_CHOICES = [
   'JetBrains Mono',
 ];
 
-const COLOR_SWATCHES = ['#FFFFFF', '#FDE047', '#93C5FD', '#C4B5FD', '#86EFAC'];
+const COLOR_SWATCHES = [
+  '#FFFFFF',
+  '#22D3EE',
+  '#F472B6',
+  '#FDE047',
+  '#93C5FD',
+  '#C4B5FD',
+  '#86EFAC',
+];
 
 const STYLE_PRESETS: Array<{
   id: string;
   label: string;
+  swatch: string;
   patch: Partial<SubtitleStyle>;
 }> = [
   {
+    id: 'tiktok-neon',
+    label: 'TikTok Neon',
+    swatch: '#22D3EE',
+    patch: {
+      fontFamily: 'Plus Jakarta Sans',
+      fontSize: 32,
+      subtitlePlacement: 'overlay',
+      position: 'middle',
+      textColor: '#22D3EE',
+      backgroundOpacity: 0.72,
+      bold: true,
+      outline: true,
+      wordHighlight: true,
+    },
+  },
+  {
+    id: 'cinematic-clean',
+    label: 'Cinematic Clean',
+    swatch: '#FFFFFF',
+    patch: {
+      fontFamily: 'Georgia',
+      fontSize: 26,
+      subtitlePlacement: 'below-video',
+      position: 'bottom',
+      textColor: '#FFFFFF',
+      backgroundOpacity: 0.9,
+      bold: false,
+      outline: true,
+      showOriginalText: true,
+      wordHighlight: false,
+    },
+  },
+  {
+    id: 'cyberpunk-bold',
+    label: 'Cyberpunk Bold',
+    swatch: '#F472B6',
+    patch: {
+      fontFamily: 'JetBrains Mono',
+      fontSize: 30,
+      subtitlePlacement: 'overlay',
+      position: 'bottom',
+      textColor: '#F472B6',
+      backgroundOpacity: 0.85,
+      bold: true,
+      outline: true,
+      wordHighlight: true,
+    },
+  },
+  {
     id: 'cinema',
     label: 'Cinema Band',
+    swatch: '#C4B5FD',
     patch: {
+      fontFamily: 'Plus Jakarta Sans',
+      fontSize: 28,
       subtitlePlacement: 'below-video',
+      position: 'bottom',
       textColor: '#FFFFFF',
       backgroundOpacity: 0.85,
       bold: true,
       outline: true,
+      wordHighlight: true,
     },
   },
   {
     id: 'yellow',
     label: 'Broadcast Yellow',
+    swatch: '#FDE047',
     patch: {
+      fontFamily: 'DM Sans',
+      fontSize: 28,
       subtitlePlacement: 'overlay',
       position: 'bottom',
       textColor: '#FDE047',
@@ -94,22 +160,14 @@ const STYLE_PRESETS: Array<{
     },
   },
   {
-    id: 'minimal',
-    label: 'Minimal Clean',
-    patch: {
-      subtitlePlacement: 'overlay',
-      position: 'bottom',
-      textColor: '#FFFFFF',
-      backgroundOpacity: 0,
-      bold: false,
-      outline: true,
-    },
-  },
-  {
     id: 'contrast',
     label: 'High Contrast',
+    swatch: '#93C5FD',
     patch: {
+      fontFamily: 'Verdana',
+      fontSize: 30,
       subtitlePlacement: 'below-video',
+      position: 'bottom',
       textColor: '#93C5FD',
       backgroundOpacity: 0.95,
       bold: true,
@@ -117,6 +175,21 @@ const STYLE_PRESETS: Array<{
     },
   },
 ];
+
+function isPresetActive(
+  style: SubtitleStyle,
+  patch: Partial<SubtitleStyle>
+): boolean {
+  return (Object.keys(patch) as Array<keyof SubtitleStyle>).every((key) => {
+    if (key === 'textColor') {
+      return style.textColor.toUpperCase() === String(patch.textColor).toUpperCase();
+    }
+    if (key === 'subtitlePlacement') {
+      return (style.subtitlePlacement ?? 'below-video') === patch.subtitlePlacement;
+    }
+    return style[key] === patch[key];
+  });
+}
 
 const PAGE_SIZE = 50;
 
@@ -901,21 +974,41 @@ export function SubtitlesView({
 
           {/* Subtitle Styling Panel */}
           <div className="rounded-xl border border-white/10 bg-[#11131D] p-5 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h3 className="text-sm font-semibold text-white">
-                Real-Time Subtitle Customization
-              </h3>
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-sm font-semibold text-white">
+                  Real-Time Subtitle Customization
+                </h3>
+                <span className="text-[11px] text-[#8D95B0]">
+                  Quick Theme Presets
+                </span>
+              </div>
               <div className="flex flex-wrap items-center gap-1.5">
-                {STYLE_PRESETS.map((preset) => (
-                  <button
-                    key={preset.id}
-                    type="button"
-                    onClick={() => updateStyle(preset.patch)}
-                    className="px-2.5 py-1 rounded-md border border-white/10 bg-[#171A27] hover:bg-white/10 text-[11px] font-medium text-[#D7DCF0] whitespace-nowrap"
-                  >
-                    {preset.label}
-                  </button>
-                ))}
+                {STYLE_PRESETS.map((preset) => {
+                  const active = isPresetActive(style, preset.patch);
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() => {
+                        updateStyle(preset.patch);
+                        setNotice(`Applied "${preset.label}" subtitle preset.`);
+                      }}
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-[11px] font-medium whitespace-nowrap transition-colors ${
+                        active
+                          ? 'border-[#7C5CFF] bg-[#7C5CFF]/20 text-white'
+                          : 'border-white/10 bg-[#171A27] hover:bg-white/10 text-[#D7DCF0]'
+                      }`}
+                    >
+                      <span
+                        className="w-2 h-2 rounded-full shrink-0 ring-1 ring-white/25"
+                        style={{ backgroundColor: preset.swatch }}
+                        aria-hidden="true"
+                      />
+                      {preset.label}
+                    </button>
+                  );
+                })}
               </div>
             </div>
 
