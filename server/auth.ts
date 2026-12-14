@@ -136,23 +136,48 @@ function extractBearerToken(req: express.Request): string | null {
   return token || null;
 }
 
+const DEFAULT_GUEST_UID = 'studio_guest';
+
+function extractWorkspaceClientId(req: express.Request): string {
+  const raw = req.headers['x-studio-client-id'];
+  const val = Array.isArray(raw) ? raw[0] : raw;
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (/^[a-zA-Z0-9_-]{8,64}$/.test(trimmed)) {
+      return trimmed;
+    }
+  }
+  return DEFAULT_GUEST_UID;
+}
+
 export async function requireAuth(
   req: express.Request,
   res: express.Response,
   next: express.NextFunction
 ): Promise<void> {
-  try {
-    const token = extractBearerToken(req);
-    if (!token) {
-      res.status(401).json({ error: 'Authentication required. Please sign in.' });
+  const token = extractBearerToken(req);
+  if (token) {
+    try {
+      req.authUser = await verifyFirebaseIdToken(token);
+      next();
+      return;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Invalid or expired session.';
+      res.status(401).json({ error: msg });
       return;
     }
-    req.authUser = await verifyFirebaseIdToken(token);
-    next();
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : 'Invalid or expired session.';
-    res.status(401).json({ error: msg });
   }
+
+  // Open studio mode: no registration or login required.
+  // Each browser gets an isolated workspace ID while admin privileges remain disabled.
+  req.authUser = {
+    uid: extractWorkspaceClientId(req),
+    email: '',
+    name: 'Studio User',
+    emailVerified: false,
+    isAdmin: false,
+  };
+  next();
 }
 
 export function requireAdmin(
@@ -181,5 +206,6 @@ export async function resolveMediaRequestUid(req: express.Request): Promise<stri
   if (mt) {
     return verifyMediaToken(mt);
   }
-  return null;
+  const clientId = extractWorkspaceClientId(req);
+  return clientId || null;
 }

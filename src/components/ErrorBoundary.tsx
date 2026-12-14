@@ -26,7 +26,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
       if (parsed && parsed.error) {
         readable =
           parsed.operationType && parsed.error.toLowerCase().includes('permission')
-            ? 'Ogolaanshaha akoonkaaga lama xaqiijin karin. Fadlan mar kale soo gal ama bogga dib u cusboonaysii.'
+            ? 'Cilad ogolaansho ayaa dhacday. Fadlan bogga dib u cusboonaysii.'
             : parsed.error;
       }
     } catch {

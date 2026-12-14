@@ -20,8 +20,38 @@ import type {
   VoiceProviderStatus,
 } from '../types';
 
+const WORKSPACE_STORAGE_KEY = 'nolan_voice_workspace_id';
 let authTokenProvider: (() => Promise<string | null>) | null = null;
 let cachedMediaToken: string | null = null;
+let cachedWorkspaceId: string | null = null;
+
+export function getStudioWorkspaceId(): string {
+  if (cachedWorkspaceId) return cachedWorkspaceId;
+  if (typeof window !== 'undefined') {
+    try {
+      const existing = window.localStorage.getItem(WORKSPACE_STORAGE_KEY)?.trim();
+      if (existing && /^[a-zA-Z0-9_-]{8,64}$/.test(existing)) {
+        cachedWorkspaceId = existing;
+        return existing;
+      }
+      const bytes = new Uint8Array(8);
+      if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+        crypto.getRandomValues(bytes);
+      } else {
+        for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+      }
+      const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+      const created = `nv_ws_${hex}`;
+      window.localStorage.setItem(WORKSPACE_STORAGE_KEY, created);
+      cachedWorkspaceId = created;
+      return created;
+    } catch {
+      // Ignore storage access errors in restricted iframes
+    }
+  }
+  cachedWorkspaceId = 'studio_guest';
+  return cachedWorkspaceId;
+}
 
 export function setAuthTokenProvider(provider: (() => Promise<string | null>) | null): void {
   authTokenProvider = provider;
@@ -41,6 +71,7 @@ export function withMediaToken(rawUrl?: string): string {
 
 async function authFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   const headers = new Headers(init?.headers ?? {});
+  headers.set('X-Studio-Client-Id', getStudioWorkspaceId());
   if (authTokenProvider) {
     const token = await authTokenProvider();
     if (token) {
@@ -333,6 +364,7 @@ export function uploadVideoWithProgress(opts: {
 
       const xhr = new XMLHttpRequest();
       xhr.open('POST', '/api/projects/upload');
+      xhr.setRequestHeader('X-Studio-Client-Id', getStudioWorkspaceId());
       if (token) {
         xhr.setRequestHeader('Authorization', `Bearer ${token}`);
       }
